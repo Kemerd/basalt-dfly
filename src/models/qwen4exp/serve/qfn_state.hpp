@@ -476,6 +476,9 @@ private:
     // placed (a slot routed this much lately is not a placement's victim either)
     static constexpr int64_t kPlaceTop = 32;
     static constexpr float kPlaceHot = 2.0f;
+    // the routing counts placements raised, as they were before (pair index, count), until a request routes: a
+    // later placement plans with these, so a newer want can take an older one's slots
+    std::vector<std::pair<size_t, float>> place_prior;
     int init_index();
     bool xq_advance(bool wait);
     bool xq_drain();

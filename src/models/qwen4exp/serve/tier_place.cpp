@@ -78,7 +78,16 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
         e = "PLACE: the adaptive pipeline in flight failed";
         return;
     }
-    const basalt::core::PlacePlan plan = basalt::core::place_swaps(g.n_layers, g.n_expert, w, host_res, drive.d.usage,
+    // the plan sees routing, not what earlier placements left: an older want's experts are victims like any other
+    std::vector<float> seen = drive.d.usage;
+    std::vector<int64_t> prior_at(seen.size(), -1);   // where a pair's count before any placement is kept
+    for (size_t k = 0; k < place_prior.size(); ++k) {
+        const size_t i = place_prior[k].first;
+        if (i >= seen.size()) continue;
+        seen[i] = place_prior[k].second;
+        prior_at[i] = (int64_t) k;
+    }
+    const basalt::core::PlacePlan plan = basalt::core::place_swaps(g.n_layers, g.n_expert, w, host_res, seen,
                                                                    prof_rank, xq_across, top, kPlaceHot, most);
     // the steps begin: a STOP from here on is this placement's (one before it was dropped above)
     std::printf("PLACING %s planned=%zu\n", name.c_str(), plan.swaps.size());
@@ -88,7 +97,7 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
     uint64_t bytes = 0;
     int64_t steps = 0;
     bool stopped = false;
-    std::vector<std::pair<int32_t, int32_t>> moved;
+    std::vector<std::pair<int32_t, int32_t>> moved, evicted;
     for (size_t at = 0; at < plan.swaps.size();) {
         if (halted() || input_waiting()) {
             stopped = true;
@@ -104,9 +113,11 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
             return;
         }
         moved.clear();
+        evicted.clear();
         for (const XSwap& x : xq) {
             bytes += (uint64_t) lay.blob_bytes(x.layer) + (x.xchg ? (uint64_t) lay.blob_bytes(x.lout) : 0);
             moved.emplace_back(x.layer, x.in);
+            evicted.emplace_back(x.lout, x.out);
         }
         if (!xq_drain()) {
             e = "PLACE: a step's copies failed";
@@ -115,7 +126,17 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
         // a placed expert counts as routed lately: the next rounds do not take its slot before its request routes
         for (const auto& [l, x] : moved) {
             const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) x;
-            if (host_res[i] >= 0) drive.d.usage[i] = std::max(drive.d.usage[i], kPlaceHot);
+            if (host_res[i] < 0) continue;
+            if (prior_at[i] < 0) {
+                prior_at[i] = (int64_t) place_prior.size();
+                place_prior.emplace_back(i, drive.d.usage[i]);
+            }
+            drive.d.usage[i] = std::max(drive.d.usage[i], kPlaceHot);
+        }
+        // an earlier placement's expert sent back to RAM keeps only its own routing, or the rounds would fetch it
+        for (const auto& [l, x] : evicted) {
+            const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) x;
+            if (host_res[i] < 0 && prior_at[i] >= 0) drive.d.usage[i] = place_prior[(size_t) prior_at[i]].second;
         }
         ++steps;
         basalt::core::progress_beat();
