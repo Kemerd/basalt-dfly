@@ -256,7 +256,8 @@ import sys
 def say(text):
     sys.stdout.write(text + "\n")
     sys.stdout.flush()
-say("INFO engine=fake text_prompt=1")
+mode = sys.argv[2]
+say("INFO engine=fake text_prompt=1" + (" batch_slots=2 solo_any_slot=1" if mode.startswith("batch") else ""))
 say("READY 4096 stop")
 rd = sys.stdin.buffer
 log = open(sys.argv[1], "ab", buffering=0)
@@ -266,11 +267,15 @@ while True:
         break
     log.write(head)
     f = head.decode().split()
-    if f[0] == "GENT":
-        body = rd.read(int([w for w in f[2:] if "=" not in w][0]))
+    if f[0] in ("GENT", "SGENT"):
+        body = rd.read(int([w for w in f[1:] if "=" not in w][-1]))
         log.write(body + b"|")
         n = len(body)
-        if sys.argv[2] == "stop":
+        if mode.endswith("hold"):
+            say("RESUME 5")
+            log.write(rd.readline())          # reads until a STOP
+            say("DONE 0 %d 2.0 0.0 cancel 0 0 5 0 0 0 0 0.0 7 0 0" % n)
+        elif mode == "stop":
             log.write(rd.readline())          # a STOP that came before the request began: lost
             say("RESUME 5")
             log.write(rd.readline())          # the one sent again at RESUME
@@ -330,6 +335,66 @@ class ProcessDraft(unittest.TestCase):
             raw = seen.read_bytes()
         self.assertTrue(raw.endswith(b"|STOP\nSTOP\n"), raw)
         self.assertEqual((out["finish"], out["reused"], out["prompt_read"]), ("cancel", 5, 3))
+
+    def wait_sent(self, seen: Path, n: int = 1) -> None:
+        end = time.monotonic() + 5
+        while not seen.exists() or seen.read_bytes().count(b"|") < n:
+            self.assertLess(time.monotonic(), end, "the draft was never sent")
+            time.sleep(0.01)
+
+    def test_batch_a_draft_skips_while_a_slot_runs_a_request_waits_or_the_lines_are_held(self):
+        prompt = PromptText(ByteTokenizer(), "<|im_start|>user\nhello")
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d, "batch")
+            with engine.slot_cv:
+                engine.slot_busy[0] = True
+            self.assertIsNone(engine.read_ahead(prompt, threading.Event(), "s"))
+            with engine.slot_cv:
+                engine.slot_busy[0] = False
+                engine.waiting = 1
+            self.assertIsNone(engine.read_ahead(prompt, threading.Event(), "s"))
+            self.assertIsNone(engine._read_ahead(prompt, threading.Event(), 0))   # past the check: still not sent
+            with engine.slot_cv:
+                engine.waiting = 0
+            with engine.ctl:
+                self.assertIsNone(engine.read_ahead(prompt, threading.Event(), "s"))
+            engine.close()
+            raw = seen.read_bytes()
+        self.assertNotIn(b"SGENT", raw)
+
+    def test_batch_a_request_that_waits_for_the_lines_stops_the_draft(self):
+        prompt = PromptText(ByteTokenizer(), "<|im_start|>user\nhello")
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d, "batch_hold")
+            out = {}
+            t = threading.Thread(target=lambda: out.update(engine.read_ahead(prompt, threading.Event(), "s")))
+            t.start()
+            self.wait_sent(seen)
+            gave_up, took = threading.Event(), []
+
+            def wait_turn():
+                try:
+                    for _ in engine._take_control(gave_up, 10):
+                        pass
+                except StopIteration:
+                    pass
+                took.append(not gave_up.is_set())
+            w = threading.Thread(target=wait_turn)
+            w.start()
+            w.join(5)
+            stopped = not w.is_alive()
+            if not stopped:                                # (let the waiter and the draft end)
+                gave_up.set()
+                engine.stop_draft()
+                w.join(5)
+            self.assertTrue(stopped, "the request waited for the whole draft")
+            self.assertEqual(took, [True])
+            engine.ctl.release()
+            t.join(5)
+            engine.close()
+            raw = seen.read_bytes()
+        self.assertIn(b"|STOP\n", raw)
+        self.assertEqual(out["finish"], "cancel")
 
 
 if __name__ == "__main__":

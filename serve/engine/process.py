@@ -1287,6 +1287,7 @@ class ProcessEngine:
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
+        self.stop_draft()                               # a draft holding the control lines gives way
         beat = time.monotonic()
         try:
             while True:
@@ -1926,14 +1927,14 @@ class ProcessEngine:
                 slot = max(mine, key=lambda b: self.slot_used[b]) if mine else self.pick_slot([0] * self.batch, 1, session)
                 self.slot_busy[slot] = True
                 self.claim_slot(slot, session)
-                self._hold(slot, 0)                     # the read overwrites what the slot held
                 born = self.gen
-            out = None
+            out, answered = None, False
             try:
                 out = self._read_ahead(prompt, cancel, slot)
+                answered = True
             finally:
                 with self.slot_cv:
-                    if self.gen == born:
+                    if self.gen == born and (out is not None or not answered):   # (None: nothing was sent)
                         self._hold(slot, out.get("reused", 0) + out.get("prompt_read", 0) if out else 0)
                         self.slot_used[slot] = time.time()
                     self.slot_busy[slot] = False
@@ -1944,17 +1945,18 @@ class ProcessEngine:
             with self.slot_cv:
                 self.slot_cv.notify_all()
 
-    def _read_ahead(self, prompt: PromptText, cancel, slot: int | None) -> dict:
+    def _read_ahead(self, prompt: PromptText, cancel, slot: int | None) -> dict | None:
         """Send the draft's read (on `slot`, or solo) and read its lines to the DONE. A STOP the engine took before
-        the request began is lost, so one sent before RESUME is sent again then."""
+        the request began is lost, so one sent before RESUME is sent again then. In --batch a request that began
+        waiting for the control lines goes first: it stops a draft that is on (stop_draft), and one not yet sent
+        is not sent (None, as for a `cancel` set before)."""
         body = prompt.text
         spans = prompt.byte_spans()
         plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
         head = "GENT 0" if slot is None else f"SGENT {slot} 0"
         with self.wlock:
-            if cancel.is_set():
-                return {"generated": 0, "prompt_tokens": 0, "prompt_ms": 0.0, "decode_ms": 0.0, "finish": "cancel",
-                        "reused": 0, "prompt_read": 0}
+            if cancel.is_set() or (slot is not None and self.waiting):
+                return None
             try:
                 self.proc.stdin.write(f"{head} draft=1 {len(body.encode('utf-8'))}{plain}\n{body}")
                 self.proc.stdin.flush()
