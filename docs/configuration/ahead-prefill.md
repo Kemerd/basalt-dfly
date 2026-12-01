@@ -29,6 +29,10 @@ left to read.
 - **Real requests win.** Any chat, messages, responses or raw completion request, and any image or video encode,
   stops every draft at once, then takes its turn as usual. So do `POST /sleep` and an unload (`POST /unload`,
   `/v1/unload`). A client that hangs up stops its own draft.
+- **The request that sends a draft follows it.** A chat request whose prompt extends the draft its own session is
+  reading lets that read end, up to 30 s, and then reads only what is left, since stopping it would only make the
+  request read the same tokens again. That session's draft still waiting is dropped. With `--parallel` 2 or more the
+  read stops as above.
 - **Checkpoints.** A draft checkpoints where its message begins and, once read, where it ends, so a request in between
   that takes the conversation elsewhere costs the next draft nothing. Draft checkpoints are the first to go when the
   cache is full, they never push out the end of a real turn, and a newer draft's replace the older ones. A draft of a

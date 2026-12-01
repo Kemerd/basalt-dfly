@@ -1204,19 +1204,20 @@ class Service:
     def ahead_prefill(self, prompt: PromptText, cancel, session=None) -> dict:
         """Read a draft (render_draft) into the conversation so its request reads only what changed; nothing is
         generated. One draft per session: a newer one replaces a waiting one and stops a reading one it does not
-        extend; a real request stops them all (preempt_drafts). `cancel`: the client left."""
+        extend; a real request stops them all, or lets the read it extends end (preempt_drafts). `cancel`: the client
+        left."""
         out = ahead_reply()
         read = getattr(self.engine, "read_ahead", None)
         if read is None or not self._draft_may_run():
             return out
-        entry = {"text": prompt.text, "stop": threading.Event()}
-        stop = _AnyEvent(cancel, entry["stop"])
+        entry = {"text": prompt.text, "stop": threading.Event(), "due": _Due()}
+        stop = _AnyEvent(cancel, entry["stop"], entry["due"])
         with self.drafts_lock:
             mine = self.drafts.setdefault(session, {"run": None, "next": None})
             if mine["next"] is not None:
                 mine["next"]["stop"].set()
             run = mine["run"]
-            if run is not None and not prompt.text.startswith(run["text"]):
+            if run is not None and not extends_draft(prompt.text, run["text"]):
                 run["stop"].set()
                 getattr(self.engine, "stop_draft", lambda: None)()
             mine["next"] = entry
@@ -1264,15 +1265,25 @@ class Service:
         return (not self.external_sleep and not self.stopping.is_set() and self.loaded()
                 and not getattr(self.engine, "asleep", False) and not getattr(self.engine, "unloaded", False))
 
-    def preempt_drafts(self) -> None:
-        """A real request is here: every draft gives way, the one reading stops now."""
+    def preempt_drafts(self, session=None, text: str | None = None) -> None:
+        """A real request is here: every draft gives way, the one reading stops now. On a solo engine a chat request
+        whose prompt `text` extends the draft its own session is reading lets that read end (within ADOPT_WAIT_S) and
+        continues from it, as it would read that much itself; a draft still waiting to read is dropped."""
+        adopt = text is not None and not getattr(self.engine, "batch", 0)
+        kept = False
         with self.drafts_lock:
-            for mine in self.drafts.values():
-                for entry in (mine["run"], mine["next"]):
-                    if entry is not None:
-                        entry["stop"].set()
+            for key, mine in self.drafts.items():
+                run = mine["run"]
+                if run is not None and adopt and key == session and extends_draft(text, run["text"]):
+                    if run["due"].at is None:
+                        run["due"].at = time.monotonic() + ADOPT_WAIT_S
+                    kept = True
+                elif run is not None:
+                    run["stop"].set()
+                if mine["next"] is not None:
+                    mine["next"]["stop"].set()
         stop = getattr(self.engine, "stop_draft", None)
-        if stop is not None:
+        if stop is not None and not kept:
             stop()
 
     def encode_prompt(self, messages, tools, kwargs, videos=None) -> list[int]:
@@ -1681,7 +1692,8 @@ class Service:
                 self.waiting[id(wait_key)] = {"api": "anthropic" if path == "/v1/messages" else "openai",
                                               "model": getattr(self.request_ctx, "model", None) or self.model,
                                               "prompt_tokens": len(ids), "started": time.time()}
-        self.preempt_drafts()                           # a draft read ahead gives way at once
+        # a draft read ahead gives way at once, unless this prompt extends the one its session is reading
+        self.preempt_drafts(session, ids.text if isinstance(ids, PromptText) else None)
         try:
             try:
                 open_gate = yield from self._vram_gate(cancel)   # a queued VRAM resize goes first
@@ -2569,6 +2581,16 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
 DRAFT_END = "\U0010FFFD"
 
 
+# the longest a real request lets the draft read it extends go on before stopping it as any other
+ADOPT_WAIT_S = 30.0
+
+
+def extends_draft(text: str, draft: str) -> bool:
+    """Whether a prompt's rendered text goes on from a draft's (render_draft): a newer draft that does waits for the
+    one reading, and a real request that does lets it end."""
+    return text.startswith(draft)
+
+
 def ahead_reply() -> dict:
     """POST /v1/ahead/prefill's answer for a draft nothing was read for; ahead_prefill fills in a read."""
     return {"object": "ahead.prefill", "status": "skipped", "prompt_tokens": 0, "reused_tokens": 0, "read_tokens": 0,
@@ -2583,6 +2605,16 @@ class _AnyEvent:
 
     def is_set(self) -> bool:
         return any(e.is_set() for e in self.events)
+
+
+class _Due:
+    """Set once its time `at` (monotonic seconds; None: never) has passed: the bound on a read a request waits for."""
+
+    def __init__(self):
+        self.at: float | None = None
+
+    def is_set(self) -> bool:
+        return self.at is not None and time.monotonic() >= self.at
 
 
 def _refuse_images(why: str):

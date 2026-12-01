@@ -1,7 +1,8 @@
 """POST /v1/ahead/prefill: a chat still being typed is read into the conversation ahead of its request.
 
 The draft's render must be a start of the real request's render; the server sends it as GENT 0 draft=1 and leaves
-the unfinished word to the engine; one draft per session, the latest winning; a real request stops a draft at once.
+the unfinished word to the engine; one draft per session, the latest winning; a real request stops a draft at once,
+unless it extends the one its session is reading on a solo engine: then that read ends first.
 """
 from __future__ import annotations
 
@@ -135,6 +136,16 @@ class AheadPrefillServer(unittest.TestCase):
         t.start()
         return t, out
 
+    def real(self, content, session="s1"):
+        return self.post("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": content}]},
+                         {"x-session-id": session} if session else None)
+
+    def real_in_background(self, content, session="s1"):
+        out = {}
+        t = threading.Thread(target=lambda: out.update(zip(("status", "body"), self.real(content, session))))
+        t.start()
+        return t, out
+
     def wait_reads(self, n):
         end = time.monotonic() + 5
         while len(self.engine.reads) < n or not self.engine.reading.is_set():
@@ -235,8 +246,7 @@ class AheadPrefillServer(unittest.TestCase):
         t, out = self.in_background("Hello th")
         self.wait_reads(1)
         start = time.monotonic()
-        status, body = self.post("/v1/chat/completions", {"model": "basalt", "messages": [
-            {"role": "user", "content": "Hello there"}]}, {"x-session-id": "s1"})
+        status, body = self.real("Goodbye")                # does not extend the draft
         t.join(10)
         self.assertLess(time.monotonic() - start, 5)
         self.assertEqual(status, 200)
@@ -244,6 +254,66 @@ class AheadPrefillServer(unittest.TestCase):
         self.assertEqual(out["body"]["status"], "cancelled")
         self.assertEqual(self.engine.draft_stops, 1)
         self.assertTrue(self.engine.requests)             # the request ran, its own passes uncancelled
+
+    def test_a_request_that_extends_its_sessions_reading_draft_lets_it_end_first(self):
+        """On a solo engine the read goes on and the request follows it; with --parallel it stops as any other."""
+        self.engine.takes_text = True                      # the prompt goes as text, as to an engine that reads drafts
+        self.engine.read_s = 0.5 if not self.engine.batch else 10.0
+        t, out = self.in_background("Hello th")
+        self.wait_reads(1)
+        r, real = self.real_in_background("Hello there")
+        while self.engine.reading.is_set() and not self.engine.batch:
+            self.assertEqual(self.engine.requests, [], "the request ran while the draft it extends was reading")
+            time.sleep(0.005)
+        r.join(10)
+        t.join(10)
+        self.assertEqual(real["status"], 200)
+        self.assertTrue(self.engine.requests)
+        if self.engine.batch:
+            self.assertEqual((out["body"]["status"], self.engine.draft_stops), ("cancelled", 1))
+        else:
+            self.assertEqual((out["body"]["status"], self.engine.draft_stops), ("done", 0))
+
+    def test_a_read_a_request_waits_for_is_stopped_past_the_bound(self):
+        self.engine.takes_text = True
+        self.engine.read_s = 10.0
+        t, out = self.in_background("Hello th")
+        self.wait_reads(1)
+        start = time.monotonic()
+        with mock.patch("serve.service.ADOPT_WAIT_S", 0.3):
+            status, _ = self.real("Hello there")
+        t.join(10)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual((status, out["body"]["status"]), (200, "cancelled"))
+
+    def test_a_draft_still_waiting_to_read_is_dropped_not_adopted(self):
+        self.engine.takes_text = True
+        held = self.svc.draft_turn if self.engine.batch else self.svc.fifo
+        held.acquire()                                     # the draft's turn is taken: it waits
+        try:
+            t, out = self.in_background("Hello th")
+            end = time.monotonic() + 5
+            while (self.svc.drafts.get("s1") or {}).get("next") is None:
+                self.assertLess(time.monotonic(), end, "the draft never waited")
+                time.sleep(0.005)
+            r, real = self.real_in_background("Hello there")
+            t.join(5)
+        finally:
+            held.release()
+        r.join(10)
+        self.assertEqual((out["body"]["status"], real["status"]), ("cancelled", 200))
+        self.assertEqual(self.engine.reads, [])
+
+    def test_a_request_stops_another_sessions_draft_even_one_it_extends(self):
+        self.engine.takes_text = True
+        self.engine.read_s = 10.0
+        t, out = self.in_background("Hello th", session="s2")
+        self.wait_reads(1)
+        start = time.monotonic()
+        status, _ = self.real("Hello there", session="s1")
+        t.join(10)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual((status, out["body"]["status"], self.engine.draft_stops), (200, "cancelled", 1))
 
     def test_raw_completions_stop_a_draft_too(self):
         self.engine.read_s = 10.0
