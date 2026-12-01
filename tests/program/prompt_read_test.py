@@ -68,6 +68,11 @@ def main() -> int:
             r = run(eng, 0, draft)
             expect(r["generated"] == 0 and not r["tokens"] and r["prompt"] == len(draft),
                    f"GEN 0 generated tokens or miscounted its prompt: {r}")
+            expect(r["read"] == len(draft) - 1, f"GEN 0 counted {r['read']} tokens read; expected {len(draft) - 1}")
+            same = run(eng, 0, draft)                           # the same read again reads nothing
+            expect(same["resume"] == len(draft) - 1 and same["read"] == 0,
+                   f"the same read again reused {same['resume']} and read {same['read']}; expected "
+                   f"{len(draft) - 1} and 0")
             ext = run(eng, 1, draft + [6] * 12)
             expect(ext["reused"] == len(draft) - 1,
                    f"a prompt extending the read reused {ext['reused']}; expected {len(draft) - 1}")
