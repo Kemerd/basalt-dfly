@@ -280,13 +280,15 @@ class AheadPrefillServer(unittest.TestCase):
     def test_a_request_that_extends_its_sessions_reading_draft_lets_it_end_first(self):
         """On a solo engine the read goes on and the request follows it; with --parallel it stops as any other."""
         self.engine.takes_text = True                      # the prompt goes as text, as to an engine that reads drafts
-        self.engine.read_s = 0.5 if not self.engine.batch else 10.0
+        self.engine.read_s = 10.0
         t, out = self.in_background("Hello th")
         self.wait_reads(1)
         r, real = self.real_in_background("Hello there")
-        while self.engine.reading.is_set() and not self.engine.batch:
+        if not self.engine.batch:
+            self.wait_taken_over()                         # the request came while the read went on
+            time.sleep(0.1)
             self.assertEqual(self.engine.requests, [], "the request ran while the draft it extends was reading")
-            time.sleep(0.005)
+            self.engine.read_s = 0.0                       # the read ends
         r.join(10)
         t.join(10)
         self.assertEqual(real["status"], 200)
