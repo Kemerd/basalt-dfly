@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 from typing import Iterator, Protocol
 
+from serve.engine.process import write_route
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import PromptText
 from serve.util.text import IM_END
@@ -38,6 +40,11 @@ class MockEngine:
         self.reading = threading.Event()                # set while a draft reads
         self.draft_stops = 0                            # stop_draft() calls that found a draft reading
         self._draft_stop = threading.Event()
+        # the expert index (ProcessEngine's --expert-index): route= writes a route file there, place() takes `place_s`
+        self.info = {"expert_index": 1}
+        self.index_dir = None
+        self.places: list[dict] = []                    # each place() call's want, in order
+        self.place_s = 0.0
 
     def queue_depth(self) -> int:
         with self.cv:
@@ -69,6 +76,37 @@ class MockEngine:
         if self.reading.is_set():
             self.draft_stops += 1
             self._draft_stop.set()
+
+    def place(self, want, cancel, top=None, most=None, step=None):
+        """ProcessEngine.place: `place_s` long, a step every 5 ms, ended by `cancel` between steps."""
+        self.places.append(want)
+        wanted = len({i for p in want.get("parts", [{"count": want.get("count", {})}]) for i in p["count"]})
+        start, steps = time.monotonic(), 0
+        while time.monotonic() - start < self.place_s:
+            if cancel.is_set():
+                break
+            time.sleep(0.005)
+            steps += 1
+        stopped = int(time.monotonic() - start < self.place_s)
+        return {"wanted": wanted, "kept": 0, "planned": wanted, "moved": 0 if stopped else wanted, "noplace": 0,
+                "steps": steps, "bytes": 0, "ms": (time.monotonic() - start) * 1000.0, "stopped": stopped}
+
+    def _route(self, sampling: dict, prompt: list[int], out: list[int], stopped: bool) -> None:
+        """route=NAME: the route file a real engine writes, two layers of eight experts, one pick per row (the token's
+        id and the layer choose it)."""
+        name = (sampling or {}).get("route")
+        if not name or self.index_dir is None:
+            return
+        parts = []
+        for rows in (prompt, out):
+            count = {}
+            for t in rows:
+                for layer in range(2):
+                    i = layer * 8 + (t + layer) % 8
+                    count[i] = count.get(i, 0.0) + 1.0
+            parts.append({"rows": len(rows), "count": count})
+        flags = (2 if (sampling or {}).get("keep") is False else 0) | (4 if stopped else 0)
+        write_route(Path(self.index_dir) / f"{name}.route", 2, 8, parts, flags)
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):   # one script: a session picks no slot
         if not self.batch:
@@ -106,9 +144,14 @@ class MockEngine:
             script = self.scripts[min(self.turns, len(self.scripts) - 1)]
             self.turns += 1
         self.script = script
-        for t in script[:max_new]:
-            if cancel.is_set():
-                return
-            if self.delay:
-                time.sleep(self.delay)
-            yield t
+        sent: list[int] = []
+        try:
+            for t in script[:max_new]:
+                if cancel.is_set():
+                    return
+                if self.delay:
+                    time.sleep(self.delay)
+                sent.append(t)
+                yield t
+        finally:
+            self._route(sampling, list(ids), sent, cancel.is_set())

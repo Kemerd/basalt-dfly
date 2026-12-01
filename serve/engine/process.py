@@ -32,6 +32,11 @@ Protocol (one line each):
   * solo in a slot (INFO solo_any_slot=1): `SGEN <slot> <max_new> [k=v ...] <ids>` (SGENI with embeddings) is a GEN on
     that slot's own state, answered like a GEN.
   * `VRAM [mib]` -> `VRAM k=v ...`; `QUIT` ends the engine.
+  * expert index (`--expert-index DIR`, INFO expert_index=1): `route=NAME` on a GEN or GENT writes DIR/NAME.route before
+    its DONE (read_route: the prompt's routing and the decode's apart); `keep=0` leaves no conversation and teaches the
+    tier nothing. `PLACE <name> [top=K] [max=N] [step=N]`, between requests, moves DIR/<name>.want's experts into the
+    VRAM tier -> `PLACE <name> wanted=N kept=N planned=N moved=N noplace=N steps=N bytes=N ms=X stopped=0|1`, or ERR;
+    a STOP or the next line ends it between its steps.
   * `ENC <image> <out> [<image> <out> ...]` (--vision): one `ENC OK <n> <nx> <ny> <ms>` per image, or `ENC ERR`;
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
@@ -40,12 +45,14 @@ Protocol (one line each):
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import math
 import os
 import queue
 import re
 import signal
+import struct
 import subprocess
 import threading
 import time
@@ -131,7 +138,72 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "ENC ", "VIDEO ",
+                  "PLACE ") + CONSOLE_LINES
+
+# --expert-index's files (docs/configuration/expert-index.md): `BRTE`, then version 1, layers, experts, flags and parts
+# (uint32), then per part its rows (uint64), its nonzero pairs (uint32) and that many (uint32 pair index, float32
+# count), little-endian, in ascending index. A route file has two parts, the prompt and the decode; a want file one.
+ROUTE_MAGIC, ROUTE_VERSION, ROUTE_PARTS = b"BRTE", 1, 2
+ROUTE_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+ROUTE_KEY, KEEP_KEY = "route", "keep"   # sampling: the request's route file name; False sends keep=0
+
+
+def read_route(path) -> dict | None:
+    """A route or want file as {flags, layers, experts, parts: [{rows, count: {pair index: count}}]}; None when it is
+    missing or fails the engine's own checks."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None
+    if len(raw) < 24 or raw[:4] != ROUTE_MAGIC:
+        return None
+    version, layers, experts, flags, n_parts = struct.unpack_from("<5I", raw, 4)
+    if version != ROUTE_VERSION or not layers or not experts or not 1 <= n_parts <= ROUTE_PARTS:
+        return None
+    n, at, parts = layers * experts, 24, []
+    for _ in range(n_parts):
+        if len(raw) - at < 12:
+            return None
+        rows, nz = struct.unpack_from("<QI", raw, at)
+        at += 12
+        if nz > n or len(raw) - at < 8 * nz:
+            return None
+        count, prev = {}, -1
+        for i, c in struct.iter_unpack("<If", raw[at:at + 8 * nz]):
+            if i >= n or i <= prev or not (math.isfinite(c) and c >= 0.0):
+                return None
+            count[i], prev = c, i
+        at += 8 * nz
+        parts.append({"rows": rows, "count": count})
+    if at != len(raw):
+        return None
+    return {"flags": flags, "layers": layers, "experts": experts, "parts": parts}
+
+
+def write_route(path, layers: int, experts: int, parts: list[dict], flags: int = 0) -> None:
+    """Write `parts` ([{rows, count: {pair index: count}}], zeros left out) in the route format, through a temporary
+    file renamed over `path`. ValueError for an index outside layers x experts, a negative or non-finite count, or
+    other than one or two parts."""
+    n = int(layers) * int(experts)
+    if n <= 0 or not 1 <= len(parts) <= ROUTE_PARTS:
+        raise ValueError(f"route file: {layers}x{experts} with {len(parts)} parts")
+    raw = ROUTE_MAGIC + struct.pack("<5I", ROUTE_VERSION, layers, experts, flags, len(parts))
+    for part in parts:
+        items = sorted((int(i), float(c)) for i, c in part["count"].items() if float(c) != 0.0)
+        for i, c in items:
+            if not 0 <= i < n or not (math.isfinite(c) and c > 0.0):
+                raise ValueError(f"route file: pair {i} count {c} is outside {layers}x{experts} or not a positive number")
+        raw += struct.pack("<QI", int(part.get("rows", 0)), len(items)) + b"".join(struct.pack("<If", i, c)
+                                                                                  for i, c in items)
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_bytes(raw)
+    os.replace(tmp, path)
+
+
+def write_want(path, layers: int, experts: int, counts: dict) -> None:
+    """A want file: one part of weights {pair index: weight} (write_route)."""
+    write_route(path, layers, experts, [{"rows": 0, "count": counts}])
 
 
 def log_unparsed(line: str, log) -> None:
@@ -315,6 +387,7 @@ class ProcessEngine:
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
         self.model_path = flag_value(args, "--model") or ""
+        self.index_dir = flag_value(args, "--expert-index")   # where route= and PLACE's files are; None: no index
         self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
         self.log_path = log
         if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
@@ -842,6 +915,61 @@ class ProcessEngine:
                 self._retire(f"the {what} command timed out")
                 raise EngineDied(f"the engine did not answer the {what} command")
 
+    PLACE_TIMEOUT_S = 600.0
+    _place_seq = itertools.count(1)
+
+    def place(self, want: dict, cancel, top: int | None = None, most: int | None = None, step: int | None = None,
+              timeout: float | None = None) -> dict:
+        """PLACE: write `want` ({layers, experts} with `parts` as read_route gives them, or one `count`) as a want file
+        in the index directory and move its experts into the VRAM tier between requests, in steps (`top` per layer,
+        at most `most`, `step` at a time). `cancel` set sends STOP, which ends it after the step in flight. The PLACE
+        line's facts. Caller holds the service FIFO. ValueError: no index, or the engine's refusal."""
+        if not self.index_dir:
+            raise ValueError("PLACE: the engine runs without --expert-index")
+        if getattr(self, "batch", 0):
+            raise ValueError("PLACE: not with parallel slots")
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        name = f"p{os.getpid()}_{next(self._place_seq)}"
+        # the engine sums a want's parts: one part of their sum says the same
+        counts: dict = {}
+        for part in want["parts"] if "parts" in want else [{"count": want["count"]}]:
+            for i, c in part["count"].items():
+                counts[i] = counts.get(i, 0.0) + c
+        write_want(Path(self.index_dir) / f"{name}.want", want["layers"], want["experts"], counts)
+        settings = "".join(f" {k}={int(v)}" for k, v in (("top", top), ("max", most), ("step", step)) if v is not None)
+        self._send(f"PLACE {name}{settings}")
+        deadline = time.monotonic() + (self.PLACE_TIMEOUT_S if timeout is None else timeout)
+        asked = False
+        try:
+            while True:
+                if cancel.is_set() and not asked:
+                    self._send("STOP")
+                    asked = True
+                try:
+                    line = self.lines.get(timeout=0.05)
+                except queue.Empty:
+                    if time.monotonic() > deadline:
+                        self._retire("the PLACE command timed out")
+                        raise EngineDied("the engine did not answer the PLACE command") from None
+                    continue
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("ERR"):
+                    raise ValueError(line[4:].strip() or "the engine refused the PLACE command")
+                if line.startswith("PLACE "):
+                    out = {}
+                    for kv in line.split()[2:]:
+                        k, _, v = kv.partition("=")
+                        out[k] = float(v) if "." in v else int(v)
+                    return out
+        finally:
+            try:
+                (Path(self.index_dir) / f"{name}.want").unlink()
+            except OSError:
+                pass
+
     ENC_TIMEOUT_S = 300.0
 
     def encode_images(self, jobs: list, timeout: float | None = None) -> list[str]:
@@ -982,8 +1110,12 @@ class ProcessEngine:
         gp = gprompt_key(sampling.get(GPROMPT_KEY)) if gram else ""
         reply = sampling.get(REPLY_KEY)
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
+        # the expert index: this request's route file, and keep=0 (a read that leaves nothing behind)
+        route = sampling.get(ROUTE_KEY)
+        ik = f" route={route}" if isinstance(route, str) and ROUTE_NAME.fullmatch(route) else ""
+        ik += " keep=0" if sampling.get(KEEP_KEY) is False else ""
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
-            + gram + gp + rk + logprobs_key(sampling.get(LOGPROBS_KEY))
+            + gram + gp + rk + logprobs_key(sampling.get(LOGPROBS_KEY)) + ik
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
