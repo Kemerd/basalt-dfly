@@ -26,7 +26,6 @@ from serve.service import available_ram_mib
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 PARK_BUSY_WAIT_S = 3.0      # a model's last request may still be closing its books when its turn ends
 GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models are parked
-DRAFT_LEAVE_S = 5.0         # how long GPU control waits for a stopped draft's turn to end
 
 
 def gib(mib: int) -> str:
@@ -34,13 +33,11 @@ def gib(mib: int) -> str:
 
 
 class Turn:
-    """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted; a
-    draft's turn (join_now) gives way to GPU control."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "draft")
+    """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
+    __slots__ = ("svc", "state", "error", "holds", "at")
 
     def __init__(self, svc, holds: bool = True):
         self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
-        self.draft = False
 
 
 def load_failure(name: str, e: Exception) -> Exception:
@@ -64,8 +61,6 @@ class Router:
         self.cv = threading.Condition()
         self.queue: collections.deque[Turn] = collections.deque()
         self.running = 0                                # granted requests that have not left
-        self.drafting = 0                               # ... of them, drafts read ahead (join_now)
-        self._quieting = 0                              # GPU control waiting for drafts to leave: none is granted
         self.swap = None                                # the swap under way: {"from", "to", "phase", "since"}
         self._unloading = None                          # active service being unloaded; holds new turns and swaps
         self._sleep_control = False                     # reject arrivals during an external ownership transition
@@ -153,35 +148,20 @@ class Router:
         return turn
 
     def join_now(self, svc) -> Turn | None:
-        """A draft's turn for `svc` only when join() would grant it at once (its model loaded, nothing waiting); else
-        None: nothing is queued, loaded or swapped for it."""
+        """A turn for `svc` only when join() would grant it at once (its model loaded, nothing waiting); else None:
+        nothing is queued, loaded or swapped for it."""
         with self.cv:
-            if (self.stopping or self.external_sleep is not None or self._sleep_control or self._quieting
-                    or not self._grantable(svc)):
+            if self.stopping or self.external_sleep is not None or self._sleep_control or not self._grantable(svc):
                 return None
             turn = Turn(svc)
-            turn.state, turn.draft = GRANTED, True
+            turn.state = GRANTED
             self.running += 1
-            self.drafting += 1
             return turn
 
     def _grantable(self, svc) -> bool:
         """Whether a turn for `svc` goes at once: its model is loaded and no swap, unload or queued turn is ahead
         (caller holds cv)."""
         return self.current is svc and not self.swap and not self._unloading and not self.queue
-
-    def _drafts_out(self) -> None:
-        """GPU control is asked for (caller holds cv): when only drafts run, they stop and their turns end (up to
-        DRAFT_LEAVE_S), no new one being granted meanwhile."""
-        preempt = getattr(self.current, "preempt_drafts", None)
-        if not self.drafting or self.running > self.drafting or self.queue or preempt is None:
-            return
-        self._quieting += 1
-        try:
-            preempt()                                   # (takes only the service's and its engine's own locks)
-            self.cv.wait_for(lambda: not self.drafting, DRAFT_LEAVE_S)
-        finally:
-            self._quieting -= 1
 
     def preload(self, svc) -> None:
         """Load `svc` through the queue, with no request behind it."""
@@ -205,7 +185,6 @@ class Router:
         with self.cv:
             if turn.state == GRANTED and turn.holds:
                 self.running -= 1
-                self.drafting -= turn.draft
             elif turn.state == WAITING:
                 self.queue.remove(turn)
             turn.state = LEFT
@@ -239,9 +218,8 @@ class Router:
         self.stop_telemetry()
 
     def sleep_control(self, wake: bool = False) -> str:
-        """An external owner takes or returns the GPU between turns; no swap or request may overlap (drafts give way)."""
+        """An external owner takes or returns the GPU between turns; no swap or request may overlap."""
         with self.cv:
-            self._drafts_out()
             if self.stopping or self.swap or self._unloading or self.running or self.queue:
                 return "busy"
             if self.multi and self.external_sleep is None and self.current is None:
@@ -270,12 +248,7 @@ class Router:
                 self.cv.notify_all()
 
     def unload(self, svc, idle_for: float | None = None) -> str:
-        """Unload `svc`: evict a parked model without waking it; else stop its engine and clear `current`. Asked for
-        (not `idle_for`), its drafts give way."""
-        if idle_for is None:
-            with self.cv:
-                if self.current is svc:
-                    self._drafts_out()
+        """Unload `svc`: evict a parked model without waking it; else stop its engine and clear `current`."""
         if not self.multi:
             return svc.unload(idle_for=idle_for)
         if not hasattr(svc.engine, "unload"):
