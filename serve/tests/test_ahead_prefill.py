@@ -6,6 +6,7 @@ the unfinished word to the engine; one draft per session, the latest winning; a 
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 import sys
 import tempfile
@@ -255,16 +256,16 @@ class AheadPrefillServer(unittest.TestCase):
 
     def test_a_client_that_leaves_stops_its_draft(self):
         self.engine.read_s = 10.0
-        stop = threading.Event()
-        messages, _, kw = openai_to_messages({"messages": [{"role": "user", "content": "Hello th"}]})
-        prompt = self.svc.render_draft(messages, None, kw)
-        out = {}
-        t = threading.Thread(target=lambda: out.update(self.svc.ahead_prefill(prompt, stop, "s9")))
-        t.start()
+        body = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "Hello th"}]}).encode()
+        conn = socket.create_connection(self.httpd.server_address[:2])
+        conn.sendall(b"POST /v1/ahead/prefill HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
         self.wait_reads(1)
-        stop.set()
-        t.join(5)
-        self.assertEqual(out["status"], "cancelled")
+        start = time.monotonic()
+        conn.close()                                       # the client leaves while its draft reads
+        while self.engine.reading.is_set():
+            self.assertLess(time.monotonic() - start, 5, "the draft read on after its client left")
+            time.sleep(0.01)
 
 
 class BatchDrafts(AheadPrefillServer):
@@ -446,6 +447,22 @@ class ProcessDraft(unittest.TestCase):
             raw = seen.read_bytes()
         self.assertTrue(raw.endswith(b"|STOP\nSTOP\n"), raw)
         self.assertEqual((out["finish"], out["reused"], out["prompt_read"]), ("cancel", 5, 3))
+
+    def test_a_client_that_leaves_stops_the_read(self):
+        prompt = PromptText(ByteTokenizer(), "<|im_start|>user\nhello")
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d, "hold")
+            cancel = threading.Event()
+            out = {}
+            t = threading.Thread(target=lambda: out.update(engine.read_ahead(prompt, cancel, None)))
+            t.start()
+            self.wait_sent(seen)
+            cancel.set()
+            t.join(10)
+            engine.close()
+            raw = seen.read_bytes()
+        self.assertIn(b"|STOP\n", raw)
+        self.assertEqual(out["finish"], "cancel")
 
     def wait_sent(self, seen: Path, n: int = 1) -> None:
         end = time.monotonic() + 5
