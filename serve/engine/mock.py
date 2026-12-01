@@ -57,9 +57,11 @@ class MockEngine:
             end = time.monotonic() + self.read_s
             while time.monotonic() < end:
                 if cancel.is_set() or self._draft_stop.is_set():
-                    return {"finish": "cancel", "prompt_tokens": n, "reused": 0, "read": 0, "ms": 1.0}
+                    return {"generated": 0, "prompt_tokens": n, "prompt_ms": 1.0, "decode_ms": 0.0, "finish": "cancel",
+                            "reused": 0, "prompt_read": 0}
                 time.sleep(0.005)
-            return {"finish": "stop", "prompt_tokens": n, "reused": 0, "read": n - 1, "ms": 1.0}
+            return {"generated": 0, "prompt_tokens": n, "prompt_ms": 1.0, "decode_ms": 0.0, "finish": "stop",
+                    "reused": 0, "prompt_read": n - 1}
         finally:
             self.reading.clear()
 

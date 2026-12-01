@@ -197,6 +197,26 @@ REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar
                 "the prompt cannot end in an image")
 
 
+def done_fields(line: str) -> dict:
+    """A DONE line's figures by name; the fields an older engine leaves off are absent."""
+    f = line.split()
+    out = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]), "decode_ms": float(f[4]),
+           "finish": f[5]}
+    if len(f) >= 9:                                       # conversation cache fields
+        out.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+    if len(f) >= 11:                                      # decode hit rate
+        out.update(hits=int(f[9]), lookups=int(f[10]))
+    if len(f) >= 13:                                      # decode lookups read from the expert file
+        out.update(file_reads=int(f[12]))
+    if len(f) >= 15:                                      # prompt tokens actually read
+        out.update(prompt_read=int(f[14]))
+    if len(f) >= 16:                                      # experts read over PCIe
+        out.update(offloaded=int(f[15]))
+    if len(f) >= 17:                                      # decode windows of this run
+        out.update(windows=int(f[16]))
+    return out
+
+
 def request_err(err: str, shown: str | None = None) -> ValueError:
     """The exception for a request's ERR text, raised with `shown` when given: ValueError when the request caused it,
     else EngineError."""
@@ -719,22 +739,8 @@ class ProcessEngine:
         self.info = {**info, **self.info}
 
     def _parse_done(self, line):
-        f = line.split()
-        self.read_ms = getattr(self, "read_ms", 0.0) + float(f[3])
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
-        if len(f) >= 9:                                   # conversation cache fields
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
-        if len(f) >= 11:                                  # decode hit rate
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
-        if len(f) >= 13:                                  # decode lookups read from the expert file
-            self.last.update(file_reads=int(f[12]))
-        if len(f) >= 15:                                  # prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
-        if len(f) >= 16:                                  # experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
-        if len(f) >= 17:                                  # decode windows of this run
-            self.last.update(windows=int(f[16]))
+        self.last = done_fields(line)
+        self.read_ms = getattr(self, "read_ms", 0.0) + self.last["prompt_ms"]
         if REQUEST_LINES:
             self._echo_request()
 
@@ -1904,8 +1910,8 @@ class ProcessEngine:
     def read_ahead(self, prompt: PromptText, cancel, session=None) -> dict | None:
         """Read a draft (a chat whose last message is still being written) into the conversation and generate nothing:
         `GENT 0 draft=1`, the engine holding back the unfinished last word. In --batch, only while no slot runs, as
-        `SGENT` on the session's slot. None when it cannot run now; else {"finish", "prompt_tokens", "reused",
-        "read", "ms"} from its DONE. `cancel` or stop_draft() stops it at once; the conversation keeps what it read."""
+        `SGENT` on the session's slot. None when it cannot run now; else its DONE's figures (done_fields). `cancel`
+        or stop_draft() stops it at once."""
         if not self.alive() or not self.info.get("text_prompt") or not self.can_stop:
             return None
         if not getattr(self, "batch", 0):
@@ -1928,7 +1934,7 @@ class ProcessEngine:
             finally:
                 with self.slot_cv:
                     if self.gen == born:
-                        self._hold(slot, out["reused"] + out["read"] if out else 0)
+                        self._hold(slot, out.get("reused", 0) + out.get("prompt_read", 0) if out else 0)
                         self.slot_used[slot] = time.time()
                     self.slot_busy[slot] = False
                     self.slot_cv.notify_all()
@@ -1947,7 +1953,8 @@ class ProcessEngine:
         head = "GENT 0" if slot is None else f"SGENT {slot} 0"
         with self.wlock:
             if cancel.is_set():
-                return {"finish": "cancel", "prompt_tokens": 0, "reused": 0, "read": 0, "ms": 0.0}
+                return {"generated": 0, "prompt_tokens": 0, "prompt_ms": 0.0, "decode_ms": 0.0, "finish": "cancel",
+                        "reused": 0, "prompt_read": 0}
             try:
                 self.proc.stdin.write(f"{head} draft=1 {len(body.encode('utf-8'))}{plain}\n{body}")
                 self.proc.stdin.flush()
@@ -1977,10 +1984,8 @@ class ProcessEngine:
                 elif line.startswith("ERR"):
                     raise request_err(line[4:].strip(), prompt.explain(line[4:].strip()))
                 elif line.startswith("DONE"):
-                    f = line.split()
                     try:
-                        return {"finish": f[5], "prompt_tokens": int(f[2]), "reused": int(f[8]),
-                                "read": int(f[14]), "ms": float(f[3])}
+                        return done_fields(line)
                     except (IndexError, ValueError):
                         raise EngineError(f"the engine's reply to a draft was not understood: {line}") from None
         finally:

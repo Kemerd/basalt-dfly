@@ -1249,9 +1249,10 @@ class Service:
                     del self.drafts[session]
         if res is None:
             return out
-        out.update(status="cancelled" if res["finish"] == "cancel" else "done" if res["read"] > 0 else "skipped",
-                   prompt_tokens=res["prompt_tokens"], reused_tokens=res["reused"], read_tokens=res["read"],
-                   ms=res["ms"])
+        read_n = res.get("prompt_read", 0)
+        out.update(status="cancelled" if res["finish"] == "cancel" else "done" if read_n > 0 else "skipped",
+                   prompt_tokens=res["prompt_tokens"], reused_tokens=res.get("reused", 0), read_tokens=read_n,
+                   ms=res["prompt_ms"])
         return out
 
     def _draft_may_run(self) -> bool:

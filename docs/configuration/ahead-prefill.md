@@ -15,19 +15,24 @@ left to read.
   held, `read_tokens` what this call read, `ms` the engine's read time. The prompt's last token is read by the request
   that follows, as with any prompt.
 - **`"skipped"`:** nothing was read. The draft adds nothing readable, or the model is not loaded, asleep, swapping or
-  busy with another model's turn. A draft never loads, wakes or queues a model. With `--parallel` 2 or more a draft runs
-  only while no slot is busy, on its session's slot.
-- **`"cancelled"`:** the read was stopped. The conversation keeps what it read up to that point.
+  busy with another model's turn, or a request or an image waits for it. A draft never loads, wakes or queues a model.
+  With `--parallel` 2 or more a draft runs only while no slot is busy and no request waits, on its session's slot or
+  else one no session holds; it never takes another session's.
+- **`"cancelled"`:** the read was stopped. The conversation keeps the checkpoints the read took (where its message
+  begins, once read that far). A read stopped between decode windows, which some models use for a short read, also
+  keeps everything it read; one stopped inside a batched chunk keeps only its checkpoints.
 
 ## Who goes first
 
 - **One draft per session.** A newer draft replaces one still waiting. It stops one that is reading only when its text
   does not extend that one's; otherwise it waits for it to finish.
-- **Real requests win.** Any chat, messages, responses or raw completion request stops every draft at once, then takes
-  its turn as usual. A client that hangs up stops its own draft.
+- **Real requests win.** Any chat, messages, responses or raw completion request, and any image or video encode,
+  stops every draft at once, then takes its turn as usual. So do `POST /sleep` and an unload (`POST /unload`,
+  `/v1/unload`). A client that hangs up stops its own draft.
 - **Checkpoints.** A draft checkpoints where its message begins and, once read, where it ends, so a request in between
   that takes the conversation elsewhere costs the next draft nothing. Draft checkpoints are the first to go when the
-  cache is full, they never push out the end of a real turn, and a newer draft's replace the older ones.
+  cache is full, they never push out the end of a real turn, and a newer draft's replace the older ones. A draft of a
+  chat's first message checkpoints the end of the system prompt as any new chat does, kept for the next one.
 
 ```sh
 curl -s localhost:8080/v1/ahead/prefill -H 'Content-Type: application/json' -H 'x-session-id: chat-42' \

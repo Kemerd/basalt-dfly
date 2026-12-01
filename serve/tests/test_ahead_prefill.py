@@ -155,6 +155,13 @@ class AheadPrefillServer(unittest.TestCase):
         status, body = self.draft("hello")
         self.assertEqual((status, body["status"], body["read_tokens"]), (200, "skipped", 0))
 
+    def test_a_read_that_read_nothing_answers_skipped(self):
+        self.engine.read_ahead = lambda prompt, cancel, session=None: {
+            "generated": 0, "prompt_tokens": 9, "prompt_ms": 0.5, "decode_ms": 0.0, "finish": "stop", "reused": 8,
+            "prompt_read": 0}
+        status, body = self.draft("hello")
+        self.assertEqual((status, body["status"], body["reused_tokens"], body["read_tokens"]), (200, "skipped", 8, 0))
+
     def test_the_latest_draft_wins(self):
         self.engine.read_s = 0.4
         a, ra = self.in_background("Hello there")
@@ -301,7 +308,9 @@ class ProcessDraft(unittest.TestCase):
         nbytes = len(prompt.text.encode())
         sent = raw[raw.index(b"GENT"):]                    # after the engine's own start lines
         self.assertEqual(sent, f"GENT 0 draft=1 {nbytes} plain=20:27\n".encode() + prompt.text.encode() + b"|")
-        self.assertEqual(out, {"finish": "stop", "prompt_tokens": nbytes, "reused": 5, "read": nbytes - 6, "ms": 4.5})
+        self.assertEqual({k: out[k] for k in ("finish", "prompt_tokens", "reused", "prompt_read", "prompt_ms")},
+                         {"finish": "stop", "prompt_tokens": nbytes, "reused": 5, "prompt_read": nbytes - 6,
+                          "prompt_ms": 4.5})
 
     def test_a_stop_before_the_read_began_is_sent_again_at_RESUME(self):
         prompt = PromptText(ByteTokenizer(), "<|im_start|>user\nhello")
@@ -320,7 +329,7 @@ class ProcessDraft(unittest.TestCase):
             engine.close()
             raw = seen.read_bytes()
         self.assertTrue(raw.endswith(b"|STOP\nSTOP\n"), raw)
-        self.assertEqual((out["finish"], out["reused"], out["read"]), ("cancel", 5, 3))
+        self.assertEqual((out["finish"], out["reused"], out["prompt_read"]), ("cancel", 5, 3))
 
 
 if __name__ == "__main__":
