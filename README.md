@@ -5,7 +5,31 @@
 A fork of [Basalt](https://github.com/jesdga95/basalt) for one job: faster drafting. A small drafter guesses the next few tokens,
 the big model checks them in one pass, and the output stays exactly what plain decoding gives. This fork is about better guesses.
 
-Measured: the DFlash 2 block drafter on Qwen3.8-Flash-Next (an NVFP4 DQ6_K pack of a fine-tune, one RTX 5090 at 546 W, expert tiers pinned, greedy) gives output identical to plain decoding and 1.2-1.6x its speed. Against the model's own MTP layer it is 1-2% faster on code and JSON (98.4 against 96.9 tok/s, 89.6 against 88.7) and 5-8% slower on prose and conversation (90.9 against 96.1); its drafts are accepted more often (71-99% against 69-98%) but it offers fewer, and its pass costs 1.7 ms a window against 0.5-0.9 ([drafting](docs/models/qwen38-flash-next.md#drafting)).
+### Results so far
+
+Qwen3.8-Flash-Next (a fine-tune, as an NVFP4 DQ6_K pack) on one RTX 5090 at 546 W, `--kv int8`, greedy, thinking off, expert
+tiers pinned, a fresh engine for every run. Decode tok/s, the mean of two runs. Every drafter's output is token for token what
+plain decoding gives.
+
+| Reply | No drafting | MTP (the model's own) | DFlash 2 | DFly2 (first drafter) |
+| --- | ---: | ---: | ---: | ---: |
+| Code | 68.3 | **96.7** | 94.9 | 56.7 |
+| Prose | 69.8 | **95.7** | 88.4 | 58.6 |
+| JSON | 55.5 | **89.7** | 88.7 | 52.5 |
+| Tokens a window (code / prose / JSON) | 1 | 3.75 / 2.46 / 5.46 | 3.80 / 2.32 / 5.12 | 1.46 / 1.04 / 1.66 |
+
+- **The built-in MTP stays the drafter to use.** DFlash 2 guesses as well on code and JSON and a little worse on prose, but its
+  pass costs 1.7-1.8 ms a window against 0.5-0.9 ms. It ties the MTP on code and JSON and trails it by 5-8% on prose. Its code
+  figure here is one fast and one slow run (97.1 and 92.6); earlier rounds had it level with the MTP or 1-2% ahead.
+- **The model card's 6-17% lead over the MTP does not show up**: not greedy, not sampled, not with three drafts a window. The card
+  measured the original FP8 model with thinking on; the fine-tune is the main suspect, not yet proven.
+- **The first DFly2 drafter is slower than not drafting.** It had 360 training steps on 1.45M tokens of code and docs and is
+  overfit (5.45 accepted drafts a block on its training text, 2.20 held out). The engine accepts exactly what the trainer predicts
+  on the same text (1.43 against 1.44 drafts a block), so the path works and the drafter is what is weak.
+- **Next: try a real DFly2 drafter.** DFly2 trains on the pack's own outputs, so a fine-tune cannot leave it behind the way it may
+  have left DFlash 2. It needs more and broader text, chat included, and a longer run ([how to train one](docs/dfly2-training.md)).
+
+Details per drafter: [drafting](docs/models/qwen38-flash-next.md#drafting).
 
 | Work | What it is | Status |
 | --- | --- | --- |
