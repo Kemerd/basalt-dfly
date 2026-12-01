@@ -68,27 +68,40 @@ class Format(unittest.TestCase):
 
 
 FAKE = r'''
-import os, shutil, sys
+import os, queue, shutil, sys, threading, time
 index = sys.argv[sys.argv.index("--expert-index") + 1]
 os.makedirs(index, exist_ok=True)
 print("INFO engine=fake context=4096 expert_index=1", flush=True)
 print("READY 4096 stop", flush=True)
 log = open(sys.argv[-1], "a")
-placing = False
-for raw in sys.stdin:
-    log.write(raw)
-    log.flush()
+lines = queue.Queue()
+
+
+def read():
+    for raw in sys.stdin:
+        log.write(raw)
+        log.flush()
+        lines.put(raw)
+    lines.put("QUIT")
+
+
+threading.Thread(target=read, daemon=True).start()
+while True:
+    raw = lines.get()
     if raw.startswith("PLACE"):
         name = raw.split()[1]
         shutil.copy(os.path.join(index, name + ".want"), os.path.join(index, name + ".seen"))
-        slow = "step=1" in raw
-        if not slow:
+        if "step=1" not in raw:
             print(f"PLACE {name} wanted=4 kept=1 planned=3 moved=3 noplace=0 steps=1 bytes=100 ms=1.5 stopped=0", flush=True)
-        else:
-            placing = name
-    elif raw.startswith("STOP") and placing:
-        print(f"PLACE {placing} wanted=4 kept=1 planned=3 moved=1 noplace=0 steps=1 bytes=10 ms=9.0 stopped=1", flush=True)
-        placing = False
+            continue
+        # a slow placement: a STOP before PLACING is dropped, as the engine does; one after it ends the steps
+        time.sleep(0.3)
+        while not lines.empty() and lines.queue[0].startswith("STOP"):
+            lines.get()
+        print(f"PLACING {name} planned=3", flush=True)
+        while not lines.get().startswith("STOP"):
+            pass
+        print(f"PLACE {name} wanted=4 kept=1 planned=3 moved=1 noplace=0 steps=1 bytes=10 ms=9.0 stopped=1", flush=True)
     elif raw.startswith("GEN"):
         print("T 65", flush=True)
         print("DONE 1 3 1.0 1.0 length 0 0 0 0 0 0 0 0.0 2 0 1", flush=True)
@@ -131,10 +144,10 @@ class Place(unittest.TestCase):
     def test_cancel_stops_the_placement(self):
         engine, lines, d = self.engine()
         cancel = threading.Event()
-        threading.Timer(0.2, cancel.set).start()
-        out = engine.place({"layers": 3, "experts": 8, "count": {1: 1.0}}, cancel, step=1)
+        threading.Timer(0.05, cancel.set).start()       # before PLACING: its STOP is dropped and sent again
+        out = engine.place({"layers": 3, "experts": 8, "count": {1: 1.0}}, cancel, step=1, timeout=10)
         self.assertEqual(out["stopped"], 1)
-        self.assertIn("STOP", lines.read_text().splitlines())
+        self.assertEqual(lines.read_text().splitlines().count("STOP"), 2)
 
     def test_route_keys_reach_the_gen_line(self):
         engine, lines, d = self.engine()

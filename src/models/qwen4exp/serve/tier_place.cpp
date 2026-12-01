@@ -33,7 +33,8 @@ int QfnRuntime::init_index() {
 
 // PLACE <name> [top=K] [max=N] [step=N]: <name>.want's top K experts of each layer, moved into the VRAM tier by
 // the adaptive rounds' copies, N swaps a step; before each step a waiting line or a STOP ends the placement,
-// with every step taken complete (the residency table is whole after each)
+// with every step taken complete (the residency table is whole after each). "PLACING <name> planned=N" opens the
+// steps, as RESUME opens a request: a STOP sent before it is dropped
 void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
     const auto t0 = Clock::now();
     if (drive.d.tally.empty()) {
@@ -79,6 +80,9 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
     }
     const basalt::core::PlacePlan plan = basalt::core::place_swaps(g.n_layers, g.n_expert, w, host_res, drive.d.usage,
                                                                    prof_rank, xq_across, top, kPlaceHot, most);
+    // the steps begin: a STOP from here on is this placement's (one before it was dropped above)
+    std::printf("PLACING %s planned=%zu\n", name.c_str(), plan.swaps.size());
+    std::fflush(stdout);
     const int64_t swapped0 = xq_swapped, noplace0 = xq_noplace;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     uint64_t bytes = 0;

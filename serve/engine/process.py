@@ -35,8 +35,9 @@ Protocol (one line each):
   * expert index (`--expert-index DIR`, INFO expert_index=1): `route=NAME` on a GEN or GENT writes DIR/NAME.route before
     its DONE (read_route: the prompt's routing and the decode's apart); `keep=0` leaves no conversation and teaches the
     tier nothing. `PLACE <name> [top=K] [max=N] [step=N]`, between requests, moves DIR/<name>.want's experts into the
-    VRAM tier -> `PLACE <name> wanted=N kept=N planned=N moved=N noplace=N steps=N bytes=N ms=X stopped=0|1`, or ERR;
-    a STOP or the next line ends it between its steps.
+    VRAM tier: `PLACING <name> planned=N` as its steps begin (a STOP before it is dropped, as before RESUME), then
+    `PLACE <name> wanted=N kept=N planned=N moved=N noplace=N steps=N bytes=N ms=X stopped=0|1`, or ERR; a STOP or
+    the next line ends it between its steps.
   * `ENC <image> <out> [<image> <out> ...]` (--vision): one `ENC OK <n> <nx> <ny> <ms>` per image, or `ENC ERR`;
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
@@ -139,7 +140,7 @@ def relay_auto_flags(line: str) -> bool:
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
                   "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "ENC ", "VIDEO ",
-                  "PLACE ") + CONSOLE_LINES
+                  "PLACE ", "PLACING ") + CONSOLE_LINES
 
 # --expert-index's files (docs/configuration/expert-index.md): `BRTE`, then version 1, layers, experts, flags and parts
 # (uint32), then per part its rows (uint64), its nonzero pairs (uint32) and that many (uint32 pair index, float32
@@ -922,8 +923,9 @@ class ProcessEngine:
               timeout: float | None = None) -> dict:
         """PLACE: write `want` ({layers, experts} with `parts` as read_route gives them, or one `count`) as a want file
         in the index directory and move its experts into the VRAM tier between requests, in steps (`top` per layer,
-        at most `most`, `step` at a time). `cancel` set sends STOP, which ends it after the step in flight. The PLACE
-        line's facts. Caller holds the service FIFO. ValueError: no index, or the engine's refusal."""
+        at most `most`, `step` at a time). `cancel` set sends STOP, which ends it after the step in flight (sent again
+        at PLACING when it came first). The PLACE line's facts. Caller holds the service FIFO. ValueError: no index,
+        or the engine's refusal."""
         if not self.index_dir:
             raise ValueError("PLACE: the engine runs without --expert-index")
         if getattr(self, "batch", 0):
@@ -958,6 +960,8 @@ class ProcessEngine:
                 line = line.strip()
                 if line.startswith("ERR"):
                     raise ValueError(line[4:].strip() or "the engine refused the PLACE command")
+                if line.startswith("PLACING ") and asked:
+                    self._send("STOP")                  # the one sent before the steps began was dropped
                 if line.startswith("PLACE "):
                     out = {}
                     for kv in line.split()[2:]:
