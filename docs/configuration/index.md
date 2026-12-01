@@ -6,7 +6,7 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 - [How settings are given](#how-settings-are-given) · [Automatic settings](#automatic-settings) · [Server](#server) · [Model and GPUs](#model-and-gpus)
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
 - [Slots](#parallel-slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
-- Pages: [models and the router](models.md), [sampling](sampling.md), [reading ahead](ahead-prefill.md), [adaptive tier](adaptive.md), [examples](examples.md), [diagnostics](diagnostics.md)
+- Pages: [models and the router](models.md), [sampling](sampling.md), [reading ahead](ahead-prefill.md), [adaptive tier](adaptive.md), [expert index](expert-index.md), [examples](examples.md), [diagnostics](diagnostics.md)
 
 ## How settings are given
 
@@ -113,6 +113,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `expert-profile` | engine | file | `data/profiles/<arch>-<layers>x<experts>.prof` | Which experts start in VRAM. |
 | `expert-profile-save` | engine | file | off | Flash-Next only. Save the learned placement on exit and periodically; a start places from it. Needs the adaptive tier. |
 | `expert-profile-save-every` | engine | minutes | 10 (`0` = on exit only) | Flash-Next only. Save period. |
+| `expert-index` | engine | directory | off | Flash-Next only. A request's routing on request, and placement from a given vector while idle (`PLACE`). Needs the adaptive tier on the main card. [expert index](expert-index.md) |
 | `resident-cpu-experts` | engine | switch | off (implied by `resident-experts`) | Flash-Next only. With `mmap-experts`: keep RAM-resident experts in ordinary RAM. |
 | `vram-elastic` | engine | switch | off | Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram)). |
 | `vram-segment-mib` | engine | MiB, at least 64 | 512 | Flash-Next only. Segment size for `vram-elastic`. |
