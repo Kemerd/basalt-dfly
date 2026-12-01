@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""A draft's checkpoint never takes a turn's place in the chain (`--serve --prompt-cache 2`).
+"""A draft's checkpoint never takes a turn's place in the chain (`--serve --prompt-cache 2`), and a finished draft's
+end keeps a checkpoint of its own beside the one where its message begins (`--prompt-cache 6`: the root, a turn, both
+draft checkpoints and a side request's turn fit).
 
     draft_checkpoint_test.py ENGINE MODEL.basalt [ENGINE ARGS...]
 
@@ -49,6 +51,27 @@ def main() -> int:
                                           "checkpoint pushed the turn boundary out")
             older = run(eng, 1, first[:a1] + [9, 14, 5])
             expect(older["reused"] == a1, f"the first turn's boundary is gone: reused {older['reused']}")
+        finally:
+            eng.stop()
+
+        # a draft's end keeps its own checkpoint: a side request that continues the draft moves the session on, and
+        # the next draft still finds both where its message begins (U) and where the last draft ended (E)
+        msg = first + [7] * 4 + [9, 13]
+        u = len(msg) - 2
+        d1 = msg + [6] * 40
+        e1 = len(d1) - 1
+        d2 = d1 + [6] * 20
+        eng = Engine([args.engine, "--model", args.model, "--serve", "--prompt-cache", "6", "--turn-token", "9",
+                      "--max-context", str(len(d2) + 4096), *extra], Path(tmp) / "engine_end.log")
+        try:
+            run(eng, 4, first)
+            run(eng, 0, d1)
+            side = run(eng, 4, d1 + [6] * 8 + [9, 14])          # a side request continuing the draft
+            expect(side["reused"] == e1, f"the side request reused {side['reused']}; expected the draft's {e1}")
+            n2 = run(eng, 0, d2)
+            expect(n2["reused"] == e1, f"the next draft reused {n2['reused']}; expected the last draft's end {e1}")
+            div = run(eng, 1, msg + [8] * 30)                   # a message that diverges where it begins
+            expect(div["reused"] == u, f"a diverging message reused {div['reused']}; expected U {u}")
         finally:
             eng.stop()
     print("draft_checkpoint_test: PASS")

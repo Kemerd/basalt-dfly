@@ -229,8 +229,11 @@ struct ConversationImageKey {
 
 struct ConversationCheckpoint {
     /// What took the checkpoint: the end of a prompt, a fixed stride inside a long one, the end of the system prompt, or a
-    /// read that generated nothing (a draft of a message still being written), which leaves before any other kind.
-    enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2, kDraft = 3 };
+    /// read that generated nothing (a draft of a message still being written) at a part of it or at its end; the two
+    /// draft kinds leave before any other.
+    enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2, kDraft = 3, kDraftEnd = 4 };
+    /// Whether `s` is one of the draft kinds.
+    static bool drafted(Source s) { return s == kDraft || s == kDraftEnd; }
     Source source = kTurnEnd;
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;

@@ -25,8 +25,9 @@ left to read.
   does not extend that one's; otherwise it waits for it to finish.
 - **Real requests win.** Any chat, messages, responses or raw completion request stops every draft at once, then takes
   its turn as usual. A client that hangs up stops its own draft.
-- **Checkpoints.** A draft's conversation checkpoints are the first to go when the cache is full, they never push out
-  the end of a real turn, and a newer draft's checkpoint replaces the older one.
+- **Checkpoints.** A draft checkpoints where its message begins and, once read, where it ends, so a request in between
+  that takes the conversation elsewhere costs the next draft nothing. Draft checkpoints are the first to go when the
+  cache is full, they never push out the end of a real turn, and a newer draft's replace the older ones.
 
 ```sh
 curl -s localhost:8080/v1/ahead/prefill -H 'Content-Type: application/json' -H 'x-session-id: chat-42' \

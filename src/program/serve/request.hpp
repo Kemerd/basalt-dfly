@@ -132,11 +132,16 @@ protected:
     int64_t turn_at{};
     int64_t root_at{};
     int64_t media_at{};
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the turn.
-    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at; }
+    /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the turn,
+    /// and the end of a read that generates nothing.
+    bool part_checkpoint(int64_t to) const {
+        return to == turn_at || to == root_at || to == media_at || (max_new == 0 && to == n - 1);
+    }
     /// What that checkpoint is: the root, else a turn's, or a draft's when the request generates nothing.
     ConvCheckpoint::Source part_source(int64_t to) const {
-        return to == root_at ? ConvCheckpoint::kRoot : max_new == 0 ? ConvCheckpoint::kDraft : ConvCheckpoint::kTurnEnd;
+        if (to == root_at) return ConvCheckpoint::kRoot;
+        if (max_new != 0) return ConvCheckpoint::kTurnEnd;
+        return to == n - 1 && to != turn_at && to != media_at ? ConvCheckpoint::kDraftEnd : ConvCheckpoint::kDraft;
     }
     int64_t at{};
     int64_t fold_p0{};

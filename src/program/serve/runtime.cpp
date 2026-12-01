@@ -86,7 +86,7 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
         if ((int64_t) c.ids.size() == to) {   // a turn end or the root outranks a stride that landed on it
             c.used = ++check_clock;
             // a draft outranks nothing, and anything else outranks a draft
-            if (source != ConvCheckpoint::kDraft && (c.source == ConvCheckpoint::kDraft || source > c.source)) c.source = source;
+            if (!ConvCheckpoint::drafted(source) && (ConvCheckpoint::drafted(c.source) || source > c.source)) c.source = source;
             return true;
         }
     return false;
@@ -94,11 +94,12 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
 
 void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
-    const auto draft = [](const ConvCheckpoint& k) { return k.source == ConvCheckpoint::kDraft; };
-    if (draft(c)) {   // a draft's checkpoint replaces the one an earlier draft of the conversation took
-        if (std::any_of(checks.begin(), checks.end(), [&](const ConvCheckpoint& k) { return draft(k) && ckd_inflight(k.state_a.data()); }))
+    const auto draft = [](const ConvCheckpoint& k) { return ConvCheckpoint::drafted(k.source); };
+    if (draft(c)) {   // a draft's checkpoint replaces the one of its kind an earlier draft of the conversation took
+        const auto older = [&](const ConvCheckpoint& k) { return k.source == c.source; };
+        if (std::any_of(checks.begin(), checks.end(), [&](const ConvCheckpoint& k) { return older(k) && ckd_inflight(k.state_a.data()); }))
             ckd_finish();
-        checks.erase(std::remove_if(checks.begin(), checks.end(), draft), checks.end());
+        checks.erase(std::remove_if(checks.begin(), checks.end(), older), checks.end());
     }
     checks.push_back(std::move(c));
     while ((int) checks.size() > o.prompt_cache) {
@@ -250,7 +251,7 @@ void Runtime::trim_check_pool() {
         for (size_t i = 0; i < chains.size(); ++i) {
             for (const ConvCheckpoint& k : *chains[i]) {
                 stamps[i].push_back(k.used);
-                drafts[i].push_back(k.source == ConvCheckpoint::kDraft ? 1 : 0);
+                drafts[i].push_back(ConvCheckpoint::drafted(k.source) ? 1 : 0);
                 held_bytes += state_bytes(k);
             }
             held += chains[i]->size();
