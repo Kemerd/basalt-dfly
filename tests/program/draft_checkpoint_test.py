@@ -56,7 +56,8 @@ def main() -> int:
             eng.stop()
 
         # a draft's end keeps its own checkpoint: a side request that continues the draft moves the session on, and
-        # the next draft still finds both where its message begins (U) and where the last draft ended (E)
+        # the next draft still finds both where its message begins (U) and where the last draft ended (E); the side
+        # request continues with text the next draft does not, so its own turn checkpoint is not on the draft's path
         msg = first + [7] * 4 + [9, 13]
         u = len(msg) - 2
         d1 = msg + [6] * 40
@@ -67,7 +68,7 @@ def main() -> int:
         try:
             run(eng, 4, first)
             run(eng, 0, d1)
-            side = run(eng, 4, d1 + [6] * 8 + [9, 14])          # a side request continuing the draft
+            side = run(eng, 4, d1 + [7] * 8 + [9, 14])          # a side request continuing the draft
             expect(side["reused"] == e1, f"the side request reused {side['reused']}; expected the draft's {e1}")
             n2 = run(eng, 0, d2)
             expect(n2["reused"] == e1, f"the next draft reused {n2['reused']}; expected the last draft's end {e1}")
