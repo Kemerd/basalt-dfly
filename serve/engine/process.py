@@ -1910,9 +1910,9 @@ class ProcessEngine:
 
     def read_ahead(self, prompt: PromptText, cancel, session=None) -> dict | None:
         """Read a draft (a chat whose last message is still being written) into the conversation and generate nothing:
-        `GENT 0 draft=1`, the engine holding back the unfinished last word. In --batch, only while no slot runs, as
-        `SGENT` on the session's slot. None when it cannot run now; else its DONE's figures (done_fields). `cancel`
-        or stop_draft() stops it at once."""
+        `GENT 0 draft=1`, the engine holding back the unfinished last word. In --batch, only while no slot runs and
+        nothing waits, as `SGENT` on the session's slot, else on a slot no session owns. None when it cannot run now;
+        else its DONE's figures (done_fields). `cancel` or stop_draft() stops it at once."""
         if not self.alive() or not self.info.get("text_prompt") or not self.can_stop:
             return None
         if not getattr(self, "batch", 0):
@@ -1924,7 +1924,12 @@ class ProcessEngine:
                 if any(self.slot_busy) or self.waiting or len(self.admission) or getattr(self, "starting", False):
                     return None
                 mine = [b for b in self.slot_order if session is not None and self.slot_owner.get(b) == session]
-                slot = max(mine, key=lambda b: self.slot_used[b]) if mine else self.pick_slot([0] * self.batch, 1, session)
+                if mine:
+                    slot = max(mine, key=lambda b: self.slot_used[b])
+                elif all(b in self.slot_owner for b in self.slot_order):
+                    return None                         # a draft never takes another session's conversation
+                else:
+                    slot = self.pick_slot([0] * self.batch, 1, session)   # (an unowned one: every slot is free)
                 self.slot_busy[slot] = True
                 self.claim_slot(slot, session)
                 born = self.gen

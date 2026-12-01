@@ -342,6 +342,39 @@ class ProcessDraft(unittest.TestCase):
             self.assertLess(time.monotonic(), end, "the draft was never sent")
             time.sleep(0.01)
 
+    def test_batch_a_draft_reads_in_its_sessions_slot_and_records_what_it_holds(self):
+        prompt = PromptText(ByteTokenizer(), "<|im_start|>user\nhello")
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d, "batch")
+            self.assertEqual(engine.batch, 2)
+            with engine.slot_cv:
+                engine.slot_owner.update({0: "other", 1: "mine"})
+            out = engine.read_ahead(prompt, threading.Event(), "mine")
+            self.assertEqual(engine.slot_held[1], out["reused"] + out["prompt_read"])
+            self.assertFalse(any(engine.slot_busy))
+            engine.close()
+            raw = seen.read_bytes()
+        n = len(prompt.text.encode())
+        self.assertIn(f"SGENT 1 0 draft=1 {n}\n".encode(), raw)
+
+    def test_batch_a_draft_takes_an_unowned_slot_and_never_another_sessions(self):
+        prompt = PromptText(ByteTokenizer(), "<|im_start|>user\nhello")
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d, "batch")
+            with engine.slot_cv:
+                engine.slot_owner.update({0: "a"})
+            self.assertIsNotNone(engine.read_ahead(prompt, threading.Event(), "c"))
+            self.assertEqual(engine.slot_owner, {0: "a", 1: "c"})
+            with engine.slot_cv:
+                engine.slot_owner.update({1: "b"})
+            held = list(engine.slot_held)
+            self.assertIsNone(engine.read_ahead(prompt, threading.Event(), "c"))
+            self.assertIsNone(engine.read_ahead(prompt, threading.Event(), None))
+            self.assertEqual((engine.slot_owner, engine.slot_held), ({0: "a", 1: "b"}, held))
+            engine.close()
+            raw = seen.read_bytes()
+        self.assertEqual(raw.count(b"SGENT"), 1)
+
     def test_batch_a_draft_skips_while_a_slot_runs_a_request_waits_or_the_lines_are_held(self):
         prompt = PromptText(ByteTokenizer(), "<|im_start|>user\nhello")
         with tempfile.TemporaryDirectory() as d:
