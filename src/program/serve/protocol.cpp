@@ -1,6 +1,7 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/protocol.hpp"
+#include "prompt_parts.hpp"
 #include "state.hpp"
 #include "basalt_git.h"
 #include "basalt/platform/cpu.hpp"
@@ -224,8 +225,9 @@ int Runtime::init_protocol() {
         // PROMPT <nbytes> [plain=a:b,...] + nbytes of text: the same, held by handle and answered at once "PROMPT
         // <handle> <n>" (or "PROMPT ERR <why>"); the main loop never sees it.  PROMPTI [img] <ids> likewise.
         // GENT/SGENT/BGENT <...> <max_new> [k=v ...] <nbytes> [plain=a:b,...] + nbytes of UTF-8: tokenize here and hand
-        // the main loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  False: the input ends
-        // inside the payload.
+        // the main loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  draft=1: the text ends
+        // in a message still being written, whose last word is held back (draft_keep).  False: the input ends inside
+        // the payload.
         auto take_text = [&](const std::string& head_line, std::string& line_out) -> bool {
             std::vector<std::string> tk;
             {
@@ -237,10 +239,12 @@ int Runtime::init_protocol() {
             long long nbytes = -1;
             std::string plain_text;
             bool sp = true;   // sp=0: tokenize the payload as plain text (no special tokens; the raw-completion API)
+            bool draft = false;
             for (size_t i = 1; i < tk.size(); ++i) {
                 if (i < lead) head += " " + tk[i];
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
                 else if (tk[i] == "sp=0") sp = false;
+                else if (tk[i] == "draft=1") draft = true;
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
                 else if (nbytes < 0) {
                     char* nb_end = nullptr;
@@ -270,6 +274,18 @@ int Runtime::init_protocol() {
             std::vector<int32_t> tids;
             std::string terr;
             if (!text_tokenizer.encode(payload, sp, spans, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
+            if (draft) {   // the message starts after the last special token: nothing before it is held
+                std::string bytes;
+                std::vector<size_t> lens(tids.size());
+                size_t floor = 0;
+                for (size_t i = 0; i < tids.size(); ++i) {
+                    const std::string& b = text_tokenizer.token_bytes(tids[i]);
+                    bytes += b;
+                    lens[i] = b.size();
+                    if (text_tokenizer.is_special(tids[i])) floor = i + 1;
+                }
+                tids.resize(draft_keep(bytes, lens, floor));
+            }
             if (tids.empty()) { line_out = "ERR_GENT empty prompt"; return true; }
             if (tk[0] == "PROMPT") {
                 const size_t n = tids.size();

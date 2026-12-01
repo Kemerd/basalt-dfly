@@ -1,9 +1,10 @@
-// src/program/serve/prompt_parts.hpp - where a prompt's read stops for a checkpoint (header-only, no GPU).
+// src/program/serve/prompt_parts.hpp - where a prompt's read stops for a checkpoint, and what a draft's read keeps (header-only, no GPU).
 #pragma once
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,6 +36,24 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
             return i >= min_tokens && !reply ? i : -1;
         }
     return -1;
+}
+
+/// The tokens a draft (a message still being written) keeps for its read: all but the trailing ones of its last, possibly
+/// unfinished word, which the finished message may spell with other tokens.  A token is held when its bytes reach past the
+/// start of the whitespace run before that word (a space, tab or line break); with no whitespace past the first `floor`
+/// tokens, every token past them is held.  `bytes` are the tokens' bytes in order, `lens[i]` token i's share of them; the
+/// first `floor` tokens (the conversation before the message) are never held.
+inline size_t draft_keep(std::string_view bytes, const std::vector<size_t>& lens, size_t floor) {
+    floor = std::min(floor, lens.size());
+    size_t floor_end = 0;
+    for (size_t i = 0; i < floor; ++i) floor_end += lens[i];
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; };
+    size_t cut = bytes.size();
+    while (cut > floor_end && !space(bytes[cut - 1])) --cut;   // the last word
+    while (cut > floor_end && space(bytes[cut - 1])) --cut;    // the whitespace before it
+    size_t keep = 0, end = 0;
+    while (keep < lens.size() && end + lens[keep] <= cut) end += lens[keep++];
+    return std::max(keep, floor);
 }
 
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,

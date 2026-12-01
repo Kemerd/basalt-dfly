@@ -1,9 +1,12 @@
-// tests/program/prompt_parts_test.cpp - where a prompt read from token 0 places the chain's root (header-only, CPU).
+// tests/program/prompt_parts_test.cpp - where a prompt read from token 0 places the chain's root, and what a draft's
+// read keeps (header-only, CPU).
 #include "program/serve/prompt_parts.hpp"
 
 #include <cstdio>
+#include <string>
 #include <vector>
 
+using basalt::program::serve::draft_keep;
 using basalt::program::serve::root_boundary;
 
 namespace {
@@ -18,6 +21,16 @@ void turn(std::vector<int64_t>& ids, int64_t role, int len) {
     ids.push_back(kTurn);
     ids.push_back(role);
     ids.insert(ids.end(), (size_t) len, kText);
+}
+// the tokens a draft spelled by `pieces` keeps, the first `floor` never held
+size_t keeps(const std::vector<std::string>& pieces, size_t floor) {
+    std::string bytes;
+    std::vector<size_t> lens;
+    for (const std::string& p : pieces) {
+        bytes += p;
+        lens.push_back(p.size());
+    }
+    return draft_keep(bytes, lens, floor);
 }
 }  // namespace
 
@@ -119,6 +132,28 @@ int main() {
         check(src.empty() && dst.size() == 4 && dst[2].imgs == std::vector<int32_t>{7} && dst[3].ids.size() == 5,
               "merging idle slot 0 checkpoints back skips exact duplicates and preserves distinct checkpoints");
     }
+    // a draft: the special token that opens the message, its role, then what has been typed so far
+    const std::string open = "<|im_start|>";
+    check(keeps({open, "user", "\n", "hello", " wor"}, 1) == 4, "a draft mid-word: the word's token is held");
+    check(keeps({open, "user", "\n", "hello", " world", " "}, 1) == 5,
+          "a trailing space: only the space is held, the word before it is finished");
+    check(keeps({open, "user", "\n", "one", " two", "\n\n\n", "Th"}, 1) == 5,
+          "a run of line breaks before the last word: the run is held with it");
+    check(keeps({open, "user", "\n", "Hi", ".\n\n", "Ne"}, 1) == 4,
+          "a token that reaches into the run from before it is held");
+    check(keeps({open, "user", "\n", "hello"}, 1) == 2, "a single word: held back to the start of the message");
+    check(keeps({open, "\xe4\xbd\xa0\xe5\xa5\xbd", "\xe4\xb8\x96\xe7\x95\x8c"}, 1) == 1,
+          "no whitespace in the message: everything past the special token is held");
+    check(keeps({open, "user", "\n", "h", "\xc3", "\xa9llo", " w", "\xc3\xb6", "rld"}, 1) == 6,
+          "multi-byte characters cut across tokens: held from the space on");
+    check(keeps({open, "user", "\n", "caf\xc3", "\xa9", " \xc3\xa0", " la"}, 1) == 6,
+          "a word of multi-byte characters before the last: kept whole");
+    check(keeps({"one", " two", "<|im_end|>", "<|User|>", "three"}, 4) == 4,
+          "a message with no whitespace never holds back into the turns before it");
+    check(keeps({"one", " two", " thr"}, 0) == 2, "no special token: the whole text is the message");
+    check(keeps({"thr"}, 0) == 0, "a lone unfinished word with nothing before it: nothing kept");
+    check(keeps({open, "user", "\n", "done", " "}, 9) == 5, "a floor past the tokens keeps them all");
+
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }
