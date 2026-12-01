@@ -7,6 +7,7 @@
 #include "basalt/core/vmm.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <utility>
@@ -138,6 +139,194 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         return false;
     }
     return true;
+}
+
+namespace {
+constexpr uint32_t kRouteMagic = 0x45545242u;   // "BRTE" in file order
+constexpr uint32_t kRouteVersion = 1u;
+constexpr size_t kRouteParts = 2;
+}  // namespace
+
+bool write_route_vector(const std::string& path, int64_t n_layers, int64_t n_expert, const RouteVector& v,
+                        std::string& err) {
+    const size_t n = (size_t) (n_layers * n_expert);
+    if (n_layers <= 0 || n_expert <= 0 || n > UINT32_MAX || v.parts.empty() || v.parts.size() > kRouteParts) {
+        err = "write_route_vector: the layout or the parts do not fit the format";
+        return false;
+    }
+    std::vector<uint8_t> out;
+    auto put = [&](const void* p, size_t b) { out.insert(out.end(), (const uint8_t*) p, (const uint8_t*) p + b); };
+    const uint32_t hdr[6] = {kRouteMagic, kRouteVersion, (uint32_t) n_layers, (uint32_t) n_expert, v.flags,
+                             (uint32_t) v.parts.size()};
+    put(hdr, sizeof hdr);
+    for (const RouteVector::Part& part : v.parts) {
+        if (part.count.size() != n) {
+            err = "write_route_vector: a part does not hold one count per pair";
+            return false;
+        }
+        uint32_t nz = 0;
+        for (const float c : part.count) nz += c != 0.0f;
+        put(&part.rows, 8);
+        put(&nz, 4);
+        for (uint32_t i = 0; i < (uint32_t) n; ++i) {
+            const float c = part.count[i];
+            if (c == 0.0f) continue;
+            put(&i, 4);
+            put(&c, 4);
+        }
+    }
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        err = "write_route_vector: cannot create " + tmp;
+        return false;
+    }
+    bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
+    ok = (std::fclose(f) == 0) && ok;
+    std::error_code ec;
+    if (ok) std::filesystem::rename(tmp, path, ec);
+    if (!ok || ec) {
+        std::filesystem::remove(tmp, ec);
+        err = "write_route_vector: cannot write " + path;
+        return false;
+    }
+    return true;
+}
+
+bool read_route_vector(const std::string& path, int64_t n_layers, int64_t n_expert, RouteVector& v, std::string& err) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        err = "read_route_vector: cannot open " + path;
+        return false;
+    }
+    std::vector<uint8_t> raw;
+    uint8_t buf[1 << 16];
+    for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) raw.insert(raw.end(), buf, buf + got);
+    std::fclose(f);
+    size_t at = 0;
+    auto take = [&](void* p, size_t b) {
+        if (raw.size() - at < b) return false;
+        std::memcpy(p, raw.data() + at, b);
+        at += b;
+        return true;
+    };
+    uint32_t hdr[6] = {};
+    if (!take(hdr, sizeof hdr) || hdr[0] != kRouteMagic || hdr[1] != kRouteVersion) {
+        err = "read_route_vector: " + path + " is not a route file";
+        return false;
+    }
+    if ((int64_t) hdr[2] != n_layers || (int64_t) hdr[3] != n_expert) {
+        err = "read_route_vector: " + path + " is " + std::to_string(hdr[2]) + "x" + std::to_string(hdr[3]) +
+              " but this model is " + std::to_string(n_layers) + "x" + std::to_string(n_expert);
+        return false;
+    }
+    if (hdr[5] == 0 || hdr[5] > kRouteParts) {
+        err = "read_route_vector: " + path + " has " + std::to_string(hdr[5]) + " parts";
+        return false;
+    }
+    const size_t n = (size_t) (n_layers * n_expert);
+    RouteVector r;
+    r.flags = hdr[4];
+    r.parts.resize(hdr[5]);
+    for (RouteVector::Part& part : r.parts) {
+        uint32_t nz = 0;
+        if (!take(&part.rows, 8) || !take(&nz, 4) || nz > n) {
+            err = "read_route_vector: " + path + " is truncated or its part is too large";
+            return false;
+        }
+        part.count.assign(n, 0.0f);
+        int64_t prev = -1;
+        for (uint32_t k = 0; k < nz; ++k) {
+            uint32_t i = 0;
+            float c = 0.0f;
+            if (!take(&i, 4) || !take(&c, 4)) {
+                err = "read_route_vector: " + path + " is truncated";
+                return false;
+            }
+            if ((size_t) i >= n || (int64_t) i <= prev) {
+                err = "read_route_vector: " + path + " has a pair index out of range or out of order";
+                return false;
+            }
+            if (!std::isfinite(c) || c < 0.0f) {
+                err = "read_route_vector: " + path + " has a negative or non-finite count";
+                return false;
+            }
+            part.count[i] = c;
+            prev = (int64_t) i;
+        }
+    }
+    if (at != raw.size()) {
+        err = "read_route_vector: " + path + " has bytes past its last part";
+        return false;
+    }
+    v = std::move(r);
+    return true;
+}
+
+PlacePlan place_swaps(int64_t n_layers, int64_t n_expert, const std::vector<float>& want,
+                      const std::vector<int32_t>& host_res, const std::vector<float>& usage,
+                      const std::vector<int32_t>& prof_rank, bool across, int64_t top_per_layer, float hot_bar,
+                      int64_t max_swaps) {
+    PlacePlan plan;
+    const size_t n = (size_t) (n_layers * n_expert);
+    if (n_layers <= 0 || n_expert <= 0 || want.size() != n || host_res.size() != n || usage.size() != n ||
+        prof_rank.size() != n || top_per_layer <= 0)
+        return plan;
+    // the wanted set: each layer's top pairs by want, and their share of the layer's want
+    std::vector<uint8_t> in_set(n, 0);
+    std::vector<float> share(n, 0.0f);
+    std::vector<int32_t> order;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const float* w = want.data() + l * n_expert;
+        order.clear();
+        double sum = 0.0;
+        for (int32_t e = 0; e < (int32_t) n_expert; ++e)
+            if (w[e] > 0.0f) {
+                order.push_back(e);
+                sum += w[e];
+            }
+        const size_t k = std::min(order.size(), (size_t) top_per_layer);
+        std::partial_sort(order.begin(), order.begin() + (std::ptrdiff_t) k, order.end(),
+                          [&](int32_t a, int32_t b) { return w[a] != w[b] ? w[a] > w[b] : a < b; });
+        for (size_t j = 0; j < k; ++j) {
+            const size_t i = (size_t) (l * n_expert + order[j]);
+            in_set[i] = 1;
+            share[i] = (float) (w[order[j]] / sum);
+            ++plan.wanted;
+            plan.kept += host_res[i] >= 0;
+        }
+    }
+    struct Ent { float key; int32_t layer, e; };
+    std::vector<Ent> cand;
+    std::vector<std::vector<Ent>> vict((size_t) (across ? 1 : n_layers));
+    for (int64_t l = 0; l < n_layers; ++l)
+        for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
+            const size_t i = (size_t) (l * n_expert + e);
+            if (in_set[i] && host_res[i] < 0) cand.push_back({share[i], (int32_t) l, e});
+            else if (!in_set[i] && host_res[i] >= 0 && usage[i] < hot_bar)
+                vict[across ? 0 : (size_t) l].push_back({usage[i], (int32_t) l, e});
+        }
+    std::sort(cand.begin(), cand.end(), [](const Ent& a, const Ent& b) {
+        return a.key != b.key ? a.key > b.key : std::make_pair(a.layer, a.e) < std::make_pair(b.layer, b.e);
+    });
+    // a victim: the least routed lately, then the least wanted, then the profile's worst rank
+    auto victim_order = [&](const Ent& a, const Ent& b) {
+        const size_t ia = (size_t) (a.layer * n_expert + a.e), ib = (size_t) (b.layer * n_expert + b.e);
+        if (a.key != b.key) return a.key < b.key;
+        if (want[ia] != want[ib]) return want[ia] < want[ib];
+        if (prof_rank[ia] != prof_rank[ib]) return prof_rank[ia] > prof_rank[ib];
+        return ia < ib;
+    };
+    for (auto& v : vict) std::sort(v.begin(), v.end(), victim_order);
+    std::vector<size_t> next(vict.size(), 0);
+    for (const Ent& c : cand) {
+        if ((int64_t) plan.swaps.size() >= max_swaps) break;
+        const size_t q = across ? 0 : (size_t) c.layer;
+        if (next[q] >= vict[q].size()) continue;   // its layer has no slot to give
+        const Ent& v = vict[q][next[q]++];
+        plan.swaps.push_back({c.key, c.layer, c.e, v.e, v.layer});
+    }
+    return plan;
 }
 
 ExpertCache::~ExpertCache() { close(); }

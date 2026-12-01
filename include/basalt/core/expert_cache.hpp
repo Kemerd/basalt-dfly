@@ -103,6 +103,60 @@ inline bool build_expert_rank(const std::vector<std::pair<int32_t, int32_t>>& pa
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
 
+/// One request's routing over the (layer, expert) pairs (`--expert-index`): a request's report (`<id>.route`: the
+/// prompt's rows, then the decode's) or a placement's target (`<id>.want`: one part of weights).  Each part holds its
+/// row count and one count or weight per pair, `n_layers x n_expert` floats indexed `layer * n_expert + expert`.
+struct RouteVector {
+    static constexpr uint32_t kMixed = 1u;       ///< batch slots routed beside it: the counts are not its own alone
+    static constexpr uint32_t kThrowaway = 2u;   ///< a read that keeps no conversation and teaches the tier nothing (keep=0)
+    static constexpr uint32_t kStopped = 4u;     ///< a STOP ended it early
+    struct Part {
+        uint64_t rows = 0;
+        std::vector<float> count;
+    };
+    uint32_t flags = 0;
+    std::vector<Part> parts;
+};
+
+/// A route or want file's name in the index directory: 1 to 64 of `A-Z a-z 0-9 _ -` (no path, no dot).
+inline bool route_name_ok(const std::string& name) {
+    if (name.empty() || name.size() > 64) return false;
+    for (const char c : name)
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    return true;
+}
+
+/// The route file: `'BRTE', 1, n_layers, n_expert, flags, n_parts` (uint32, little-endian), then per part its rows
+/// (uint64), its nonzero pairs (uint32) and that many `(uint32 pair index, float32 count)` in ascending index.
+/// Atomically, as write_expert_profile.  At most two parts.
+bool write_route_vector(const std::string& path, int64_t n_layers, int64_t n_expert, const RouteVector& v,
+                        std::string& err);
+/// Reads a route file of this model's layout; refuses a wrong magic, version or layout, more than two parts, an index
+/// out of range or out of order, a negative or non-finite count, and a short or overlong file.
+bool read_route_vector(const std::string& path, int64_t n_layers, int64_t n_expert, RouteVector& v, std::string& err);
+
+/// A placement's swap: `in` (of `layer`) takes the slot of resident `out` (of `lout`), as an adaptive round's.
+struct PlaceSwap {
+    float gain;
+    int32_t layer, in, out, lout;
+};
+struct PlacePlan {
+    std::vector<PlaceSwap> swaps;   ///< best first
+    int64_t wanted = 0;             ///< the pairs the target asks for
+    int64_t kept = 0;               ///< of them, the ones resident already
+};
+/// The swaps that bring a target's most wanted experts into the VRAM tier.  The wanted set is each layer's
+/// `top_per_layer` pairs of highest `want` (above 0); its missing pairs come in best first by their share of their
+/// layer's want, at most `max_swaps`.  Each takes the slot of a resident pair outside the set routed below
+/// `hot_bar` lately (`usage`), the least routed first, then the least wanted, then the profile's worst rank
+/// (`prof_rank`); `across`: from any layer, else from its own.  The tables are n_layers x n_expert; `host_res` the
+/// slot or -1.
+PlacePlan place_swaps(int64_t n_layers, int64_t n_expert, const std::vector<float>& want,
+                      const std::vector<int32_t>& host_res, const std::vector<float>& usage,
+                      const std::vector<int32_t>& prof_rank, bool across, int64_t top_per_layer, float hot_bar,
+                      int64_t max_swaps);
+
 class ExpertCache {
 public:
     static constexpr uint64_t kReadPast = 4096;   ///< bytes after the last slot of open_sized's arena (the kernels' last loads)
