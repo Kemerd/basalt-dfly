@@ -44,8 +44,8 @@ class MockEngine:
             return len(self.admission)
 
     def read_ahead(self, prompt, cancel, session=None):
-        """A draft's read (ProcessEngine.read_ahead): `read_s` long, stopped by `cancel` or stop_draft(); None while
-        a batch request runs."""
+        """A draft's read (ProcessEngine.read_ahead): `read_s` long (read as it goes, so a test can end it early),
+        stopped by `cancel` or stop_draft(); None while a batch request runs."""
         with self.cv:
             if self.batch and self.busy:
                 return None
@@ -54,8 +54,8 @@ class MockEngine:
         self._draft_stop.clear()
         self.reading.set()
         try:
-            end = time.monotonic() + self.read_s
-            while time.monotonic() < end:
+            start = time.monotonic()
+            while time.monotonic() - start < self.read_s:
                 if cancel.is_set() or self._draft_stop.is_set():
                     return {"generated": 0, "prompt_tokens": n, "prompt_ms": 1.0, "decode_ms": 0.0, "finish": "cancel",
                             "reused": 0, "prompt_read": 0}

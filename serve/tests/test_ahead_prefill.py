@@ -146,6 +146,28 @@ class AheadPrefillServer(unittest.TestCase):
         t.start()
         return t, out
 
+    def draft_on_socket(self, content, session=None):
+        """A draft whose client can hang up: the open connection it was sent on."""
+        body = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": content}]}).encode()
+        header = b"x-session-id: " + session.encode() + b"\r\n" if session else b""
+        conn = socket.create_connection(self.httpd.server_address[:2])
+        conn.sendall(b"POST /v1/ahead/prefill HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                     + header + b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        return conn
+
+    def taken_over(self, session="s1"):
+        """The bound of the session's reading draft once a request has taken its read over, else None."""
+        run = (self.svc.drafts.get(session) or {}).get("run")
+        return run["due"] if run is not None and run["due"].at is not None else None
+
+    def wait_taken_over(self, session="s1"):
+        end = time.monotonic() + 5
+        while self.taken_over(session) is None:
+            self.assertTrue(self.engine.reading.is_set(), "the read ended before a request took it over")
+            self.assertLess(time.monotonic(), end, "no request took the read over")
+            time.sleep(0.005)
+        return self.taken_over(session)
+
     def wait_reads(self, n):
         end = time.monotonic() + 5
         while len(self.engine.reads) < n or not self.engine.reading.is_set():
@@ -324,12 +346,56 @@ class AheadPrefillServer(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(out["body"]["status"], "cancelled")
 
+    def test_a_read_a_request_took_over_reads_on_when_its_drafts_client_leaves(self):
+        if self.engine.batch:
+            self.skipTest("--parallel takes no read over")
+        self.engine.takes_text = True
+        self.engine.read_s = 10.0
+        conn = self.draft_on_socket("Hello th", session="s1")
+        self.wait_reads(1)
+        r, real = self.real_in_background("Hello there")
+        due = self.wait_taken_over()
+        conn.close()                                       # as a client that aborts its draft's call on send
+        end = time.monotonic() + 5
+        while not due.cancel.is_set():
+            self.assertTrue(self.engine.reading.is_set(), "the read stopped when its draft's client left")
+            self.assertLess(time.monotonic(), end, "the server never saw the draft's client leave")
+            time.sleep(0.01)
+        time.sleep(0.1)
+        self.assertTrue(self.engine.reading.is_set(), "the read stopped when its draft's client left")
+        self.engine.read_s = 0.0
+        r.join(10)
+        self.assertEqual((real["status"], self.engine.draft_stops), (200, 0))
+        self.assertTrue(self.engine.requests)
+
+    def test_a_read_a_request_took_over_is_stopped_by_no_other_draft_or_request(self):
+        if self.engine.batch:
+            self.skipTest("--parallel takes no read over")
+        self.engine.takes_text = True
+        self.engine.read_s = 10.0
+        t, out = self.in_background("Hello th")
+        self.wait_reads(1)
+        r, real = self.real_in_background("Hello there")
+        self.wait_taken_over()
+        n, newer = self.in_background("Goodbye")           # a newer draft that does not extend the read
+        o, other = self.real_in_background("Goodbye", session="s2")
+        end = time.monotonic() + 5
+        while (self.svc.drafts.get("s1") or {}).get("next") is None or self.svc.status["queued"] < 2:
+            self.assertTrue(self.engine.reading.is_set(), "the read stopped before its end")
+            self.assertLess(time.monotonic(), end, "the newer draft or the other request never came")
+            time.sleep(0.005)
+        time.sleep(0.1)
+        self.assertTrue(self.engine.reading.is_set(), "the read stopped before its end")
+        self.engine.read_s = 0.0
+        for x in (t, r, n, o):
+            x.join(10)
+        self.assertEqual((out["body"]["status"], real["status"], other["status"], newer["status"]),
+                         ("done", 200, 200, 200))
+        self.assertEqual(self.engine.draft_stops, 0)
+
     def test_a_client_that_leaves_stops_its_draft(self):
         self.engine.read_s = 10.0
-        body = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "Hello th"}]}).encode()
-        conn = socket.create_connection(self.httpd.server_address[:2])
-        conn.sendall(b"POST /v1/ahead/prefill HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
-                     b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        conn = self.draft_on_socket("Hello th")
         self.wait_reads(1)
         start = time.monotonic()
         conn.close()                                       # the client leaves while its draft reads

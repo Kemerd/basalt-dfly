@@ -1205,19 +1205,19 @@ class Service:
         """Read a draft (render_draft) into the conversation so its request reads only what changed; nothing is
         generated. One draft per session: a newer one replaces a waiting one and stops a reading one it does not
         extend; a real request stops them all, or lets the read it extends end (preempt_drafts). `cancel`: the client
-        left."""
+        left, which stops the draft until a request takes its read over (_Due)."""
         out = ahead_reply()
         read = getattr(self.engine, "read_ahead", None)
         if read is None or not self._draft_may_run():
             return out
-        entry = {"text": prompt.text, "stop": threading.Event(), "due": _Due()}
-        stop = _AnyEvent(cancel, entry["stop"], entry["due"])
+        entry = {"text": prompt.text, "stop": threading.Event(), "due": _Due(cancel)}
+        stop = _AnyEvent(entry["stop"], entry["due"])
         with self.drafts_lock:
             mine = self.drafts.setdefault(session, {"run": None, "next": None})
             if mine["next"] is not None:
                 mine["next"]["stop"].set()
             run = mine["run"]
-            if run is not None and not extends_draft(prompt.text, run["text"]):
+            if run is not None and run["due"].at is None and not extends_draft(prompt.text, run["text"]):
                 run["stop"].set()
                 getattr(self.engine, "stop_draft", lambda: None)()
             mine["next"] = entry
@@ -1268,7 +1268,8 @@ class Service:
     def preempt_drafts(self, session=None, text: str | None = None) -> None:
         """A real request is here: every draft gives way, the one reading stops now. On a solo engine a chat request
         whose prompt `text` extends the draft its own session is reading lets that read end (within ADOPT_WAIT_S) and
-        continues from it, as it would read that much itself; a draft still waiting to read is dropped."""
+        continues from it, as it would read that much itself; from then on the read is that request's, and no other
+        request or draft stops it. A draft still waiting to read is dropped."""
         adopt = text is not None and not getattr(self.engine, "batch", 0)
         kept = False
         with self.drafts_lock:
@@ -1277,7 +1278,8 @@ class Service:
                 if run is not None and adopt and key == session and extends_draft(text, run["text"]):
                     if run["due"].at is None:
                         run["due"].at = time.monotonic() + ADOPT_WAIT_S
-                    kept = True
+                if run is not None and run["due"].at is not None:
+                    kept = True                         # a request waits for this read: it is that request's
                 elif run is not None:
                     run["stop"].set()
                 if mine["next"] is not None:
@@ -2608,13 +2610,15 @@ class _AnyEvent:
 
 
 class _Due:
-    """Set once its time `at` (monotonic seconds; None: never) has passed: the bound on a read a request waits for."""
+    """A draft's own end: its client left (`cancel`) while no request waits for its read; once one does, the time `at`
+    (monotonic seconds) passing instead, the bound on that wait."""
 
-    def __init__(self):
+    def __init__(self, cancel):
+        self.cancel = cancel
         self.at: float | None = None
 
     def is_set(self) -> bool:
-        return self.at is not None and time.monotonic() >= self.at
+        return self.cancel.is_set() if self.at is None else time.monotonic() >= self.at
 
 
 def _refuse_images(why: str):
