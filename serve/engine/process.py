@@ -13,8 +13,9 @@ Protocol (one line each):
     `PT <n> <max_new>` before the first PP line. `clip=1` cuts max_new to the room the context leaves after the prompt.
     The slot and batch forms are SGENT and BGENT; the server uses GENT, and SGENT for a draft.
   * a read: `GEN 0`, `GENT 0` and `SGEN <slot> 0` read the prompt into the conversation and generate nothing (DONE
-    with 0 tokens; BGEN keeps max_new >= 1). `draft=1` on GENT/SGENT: the text ends in a message still being written,
-    whose unfinished last word the engine holds back. A STOP keeps what the read reached at its last whole window.
+    with 0 tokens, all but the last prompt token read; BGEN keeps max_new >= 1). `draft=1` on GENT/SGENT: the text
+    ends in a message still being written, whose unfinished last word the engine holds back. A STOP between decode
+    windows keeps what the read reached; one inside a batched chunk keeps only the read's checkpoints.
   * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...]` + text (the engine tokenizes) or `PROMPTI [img] <ids>` ->
     `PROMPT <handle> <n>` at once, even while a request runs (or `PROMPT ERR <why>`). `PMATCH <handle>` -> `PMATCH
     <handle> <match>:<held> ...`, one pair per slot: the tokens of the prompt the slot's idle conversation continues
