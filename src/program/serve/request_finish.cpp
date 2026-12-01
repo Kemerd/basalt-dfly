@@ -49,7 +49,7 @@ Flow Request::complete() {
     decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     if (const Flow flow = complete_begin(); flow != Flow::proceed) return flow;
     // a prompt stopped halfway between two chunks leaves nothing to continue from (the checkpoints taken while reading
-    // it are still good); one stopped after a committed window holds what it read, as a decode leaves it
+    // it are still good); a read (max_new 0) stopped after a committed window holds what it read, as a decode leaves it
     const bool kept_read = cancelled && stopped_at >= 0 && yielded_at < 0;
     if (kept_read) consumed.assign(ids32.begin(), ids32.begin() + stopped_at);
     if (!cancelled || kept_read) {

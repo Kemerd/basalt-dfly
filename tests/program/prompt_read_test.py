@@ -6,8 +6,9 @@
 A draft is a conversation followed by a message still being written: synthetic in-vocabulary ids, with 9 as the turn
 marker, so the read takes its checkpoint where the message begins (U). The test checks that the read ends with no token,
 that a prompt extending it reads only its new tail, that one diverging inside the message reuses exactly U, that a read
-stopped between its windows keeps what it read, and that a read followed by the same prompt gives the first token the
-prompt gives alone on a fresh engine. Requires a GPU; no HTTP server is involved.
+stopped between its windows keeps what it read while an ordinary request stopped in its prompt keeps only its
+checkpoints, and that a read followed by the same prompt gives the first token the prompt gives alone on a fresh
+engine. Requires a GPU; no HTTP server is involved.
 """
 from __future__ import annotations
 
@@ -92,6 +93,22 @@ def main() -> int:
             again = run(eng, 1, long_draft)
             expect(again["reused"] == s["resume"] + s["read"],
                    f"after a stopped read the prompt reused {again['reused']}; expected {s['resume'] + s['read']}")
+        finally:
+            eng.stop()
+
+        # an ordinary request stopped inside its prompt keeps only the checkpoints it took, never what it read past them
+        base = [5] * HISTORY + [9, 13] + [6] * 4
+        tail = base + [6] * MESSAGE
+        eng = start(args, extra, tmp, "stop_gen", ctx)
+        try:
+            run(eng, 0, base)
+            g = run(eng, 1, tail, stop_after_s=0.0)
+            again = run(eng, 1, tail)
+            if g["finish"] == "cancel" and g["read"] < len(tail) - 1 - g["resume"]:
+                expect(again["reused"] <= g["resume"],
+                       f"after a stopped request the prompt reused {again['reused']}; expected at most {g['resume']}")
+            else:
+                print(f"prompt_read_test: the request's STOP came after its prompt ({g}); its keep is not checked")
         finally:
             eng.stop()
 

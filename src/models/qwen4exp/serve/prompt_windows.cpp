@@ -29,8 +29,8 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
     } no_head_sampling(runtime_.ver);
     std::vector<int32_t> win((size_t) runtime_.S), outw((size_t) runtime_.S), nxt((size_t) runtime_.S);
     for (int64_t q = a; q < b;) {
-        if (runtime_.halted()) {   // the windows so far are committed: the session holds them as a decode would
-            if (runtime_.ver.wait_commit(e)) stopped_at = q;
+        if (runtime_.halted()) {   // a read keeps the windows it committed: the session holds them as a decode would
+            if (max_new == 0 && runtime_.ver.wait_commit(e)) stopped_at = q;
             e = "cancelled";
             return false;
         }
