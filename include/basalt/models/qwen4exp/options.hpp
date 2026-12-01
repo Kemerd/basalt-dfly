@@ -46,6 +46,10 @@ struct Options : CommonOptions {
     /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
     std::string expert_profile_save;
     double expert_profile_save_min = 10.0;
+    /// --serve (opt-in): the directory of the expert index's files.  A request with `route=1` writes its routing to
+    /// `<id>.route` there; `PLACE <id>` reads `<id>.want` and moves its experts into the VRAM tier while idle.
+    /// Empty (the default): neither is accepted.
+    std::string expert_index;
     /// Capture each layer as THREE graphs and time them from outside the capture, which is the only
     /// valid way to get a per-stage table on the real graph.  Prints and exits; it is a measurement, not a run.
     bool gpu_stages = false;

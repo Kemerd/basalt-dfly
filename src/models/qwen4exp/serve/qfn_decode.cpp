@@ -38,11 +38,13 @@ void QfnRequest::seed_tiers() {
     {   // a request decoded here starts its adaptation from the experts its own prompt routed to
         std::vector<uint32_t> hist;
         int64_t hist_tokens = 0;
-        const bool seeded = !runtime_.drive.d.usage.empty() && runtime_.sp.route_hist_take(hist, hist_tokens) && (!in_slot || solo_req);
+        const bool took = !runtime_.drive.d.usage.empty() && runtime_.sp.route_hist_take(hist, hist_tokens);
+        const bool seeded = took && (!in_slot || solo_req) && req_keep;   // keep=0 teaches the tier nothing
         // a split read counted its stages' layers there
-        if (seeded && runtime_.split_hist.size() == hist.size())
+        if (took && runtime_.split_hist.size() == hist.size())
             for (size_t i = 0; i < hist.size(); ++i) hist[i] += runtime_.split_hist[i];
         runtime_.split_hist.clear();
+        if (took && !req_route.empty()) route_prompt.assign(hist.begin(), hist.end());
         if (seeded) seed_usage_from_prompt(runtime_.drive.d.usage, hist, hist_tokens, runtime_.host_res, runtime_.g.n_expert, runtime_.peer);
     }
 }
@@ -137,6 +139,8 @@ inline int QfnRequest::before_window(int T, int64_t) {
         runtime_.drive.d.layers = 0;
         runtime_.drive.d.experts = 0;
         runtime_.drive.d.failed = false;
+        // route=: the windows so far read the prompt (the first one holds its last rows); the decode's start
+        if (!first_window && tally_at_decode.empty() && !req_route.empty()) tally_at_decode = runtime_.drive.d.tally;
         // the previous adapt round's copies land first: with a non-blocking query, whether a swapped-in expert
         // ran on the GPU or the CPU (they round differently) would depend on the copy's timing
         basalt::core::decode_gaps().mark(17);
@@ -219,7 +223,7 @@ inline void QfnRequest::tier_before(int T, int e0, bool from_sfx) {
                               p + T + runtime_.S_mtp + 64 < runtime_.o.max_context;
         // the window's adaptive step, decided before it runs (the window changes none of its inputs)
         adapt_ok = true;
-        do_adapt = !runtime_.drive.d.usage.empty() && ((runtime_.rounds + 1) % runtime_.o.adapt_every) == 0 &&
+        do_adapt = !runtime_.drive.d.usage.empty() && req_keep && ((runtime_.rounds + 1) % runtime_.o.adapt_every) == 0 &&
                               (runtime_.adapt_fast ? runtime_.xq_stage == 0
                                           : (runtime_.pending.empty() && !copy_live && !runtime_.src.exchanges_staged()));
     adapt_early = false;

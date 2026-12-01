@@ -373,8 +373,9 @@ void QfnRuntime::xq_settle() {
     xq_unsettled = false;
 }
 
-// `ranked`: the round's ranking already made (rank_swaps reads nothing xq_settle changes)
-bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
+// `ranked`: the round's ranking already made (rank_swaps reads nothing xq_settle changes).  `learn` false: a
+// placement's step - the swaps as given, and the routing counts, heat, peers and saturation left as they are
+bool QfnRuntime::xq_round(std::vector<Swap>* ranked, bool learn) {
     xq_settle();
     std::vector<Swap> swaps;
     if (ranked != nullptr) swaps.swap(*ranked);
@@ -383,11 +384,11 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     // the base share goes first, then the peer takes its own from the rest, then a saturated pipeline's extra
     // swaps take what the peer left: a large round never takes the peer's candidates
     const size_t base = (size_t) o.adapt_swaps;
-    const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
-    xq_saturated = n_ranked >= base * (size_t) kSatRatio;
+    const size_t cap = !learn ? n_ranked : xq_saturated ? base * (size_t) kSatBoost : base;
+    if (learn) xq_saturated = n_ranked >= base * (size_t) kSatRatio;
     if (swaps.size() > cap) swaps.resize(cap);
     // a round with base share to spare spends it on experts routed about once lately
-    if (xq_across && swaps.size() < base) rank_once(swaps, std::min(base - swaps.size(), kOnceSwaps));
+    if (learn && xq_across && swaps.size() < base) rank_once(swaps, std::min(base - swaps.size(), kOnceSwaps));
     xq.clear();
     size_t n_noplace = 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
@@ -442,9 +443,10 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     const size_t n_base = std::min(swaps.size(), base);
     for (size_t i = 0; i < n_base; ++i)
         if (!plan(swaps[i])) { rollback_xq(); return false; }
-    for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
+    if (learn)
+        for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
     std::vector<size_t> peer_takes;
-    if (peer.valid()) {   // the peer tiers take the next most-routed CPU misses (not the ones moving to CUDA0)
+    if (learn && peer.valid()) {   // the peer tiers take the next most-routed CPU misses (not the ones moving to CUDA0)
         std::vector<int32_t> r0 = host_res;
         for (const XSwap& x : xq) r0[(size_t) x.layer * g.n_expert + x.in] = x.slot;
         std::string perr;
@@ -472,7 +474,8 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
         cudaEventRecord(adapt_ev, adapt_stream);
         xq_stage = 1;
     }
-    for (float& v : drive.d.usage) v *= fast_decay;
+    if (learn)
+        for (float& v : drive.d.usage) v *= fast_decay;
     return true;
 }
 
@@ -706,7 +709,7 @@ int QfnRuntime::init_tiers() {
     // a round made resident before its copies were done: the bookkeeping that waits for them (the next round or
     // a drain), and the RAM pages of its experts
     xq_unsettled = false;
-    return 0;
+    return init_index();
 }
 
 }  // namespace basalt::models::qwen4exp::serve

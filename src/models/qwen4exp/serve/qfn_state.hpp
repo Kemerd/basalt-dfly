@@ -224,6 +224,7 @@ public:
     basalt::model::ModelSession& slot_session(int b) override { return *slot_ss[(size_t) b]; }
     bool slot_ready(int b) override { return kv_wait.empty() || !kv_wait[(size_t) b]; }
     void probe_command(const std::string& line, std::string& e) override;
+    void place_command(const std::string& cmd, std::string& e) override;
     void sleep_command(bool down, std::string& e) override;
     void between_requests(const std::string& line) override;
     Flow run_request() override;
@@ -470,7 +471,12 @@ private:
     void rank_once(std::vector<Swap>& swaps, size_t room);
     bool adapt();
     void xq_settle();
-    bool xq_round(std::vector<Swap>* ranked = nullptr);
+    bool xq_round(std::vector<Swap>* ranked = nullptr, bool learn = true);
+    // --expert-index: a placement's want, each layer's top this many, and the routing count it leaves on what it
+    // placed (a slot routed this much lately is not a placement's victim either)
+    static constexpr int64_t kPlaceTop = 32;
+    static constexpr float kPlaceHot = 2.0f;
+    int init_index();
     bool xq_advance(bool wait);
     bool xq_drain();
     void save_profile(const char* why);

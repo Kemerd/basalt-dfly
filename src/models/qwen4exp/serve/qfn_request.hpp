@@ -175,6 +175,13 @@ private:
     int64_t req_hits{};
     int64_t req_look{};
     int64_t req_offload{};
+    // --expert-index: the batched read's counts of the prompt, the window tally where the decode began, and the
+    // routing counts a keep=0 request gives back
+    std::vector<float> route_prompt{};
+    std::vector<float> tally_at_decode{};
+    std::vector<float> usage_kept{};
+    bool index_on() const override { return !runtime_.drive.d.tally.empty(); }
+    void index_end() override;
     bool windows_ok(int64_t a, int64_t b);
     bool read_windows(int64_t a, int64_t b, std::string& e);
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);

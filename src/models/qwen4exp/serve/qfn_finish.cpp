@@ -1,6 +1,11 @@
 // src/models/qwen4exp/serve/qfn_finish.cpp - what the end of a request does to Flash-Next's verifiers, drafter and tiers.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "basalt/core/expert_cache.hpp"
+#include "basalt/models/qwen4exp/geometry.hpp"
+
+#include <cmath>
+#include <filesystem>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -49,6 +54,41 @@ Request::DoneCounts QfnRequest::done_counts() {
     dc.file_mb = (double) (runtime_.src.file_read_bytes() - file_bytes0) / 1e6;
     dc.offloaded = req_offload;
     return dc;
+}
+
+// --expert-index, before DONE: route= writes the prompt's routing (the batched read's counts and the windows before
+// the decode's first) and the decode's apart; keep=0 gives the routing counts back
+void QfnRequest::index_end() {
+    if (!req_keep && usage_kept.size() == runtime_.drive.d.usage.size()) runtime_.drive.d.usage.swap(usage_kept);
+    if (req_route.empty() || runtime_.drive.d.tally.empty()) return;
+    const std::vector<float>& tally = runtime_.drive.d.tally;
+    const size_t n = tally.size();
+    const std::vector<float>& before = tally_at_decode.size() == n ? tally_at_decode : tally;
+    basalt::core::RouteVector v;
+    v.flags = (runtime_.batch_on() || (in_slot && !solo_req) ? basalt::core::RouteVector::kMixed : 0u) |
+              (!req_keep ? basalt::core::RouteVector::kThrowaway : 0u) |
+              (cancelled ? basalt::core::RouteVector::kStopped : 0u);
+    v.parts.resize(2);
+    v.parts[0].count.assign(n, 0.0f);
+    v.parts[1].count.assign(n, 0.0f);
+    for (size_t i = 0; i < n; ++i) {
+        v.parts[0].count[i] = (i < route_prompt.size() ? route_prompt[i] : 0.0f) + before[i];
+        v.parts[1].count[i] = tally[i] - before[i];
+    }
+    // a part's rows: its busiest layer's routed entries over the router's picks per token
+    const int64_t L = runtime_.g.n_layers, E = runtime_.g.n_expert;
+    for (auto& part : v.parts) {
+        double most = 0.0;
+        for (int64_t l = 0; l < L; ++l) {
+            double s = 0.0;
+            for (int64_t e = 0; e < E; ++e) s += part.count[(size_t) (l * E + e)];
+            most = std::max(most, s);
+        }
+        part.rows = (uint64_t) std::llround(most / (double) basalt::kernels::cpu::K);
+    }
+    std::string e;
+    const std::string path = (std::filesystem::path(runtime_.o.expert_index) / (req_route + ".route")).string();
+    if (!basalt::core::write_route_vector(path, L, E, v, e)) basalt::log::warn("basalt serve", "%s", e.c_str());
 }
 
 bool QfnRequest::tiers_settle() {

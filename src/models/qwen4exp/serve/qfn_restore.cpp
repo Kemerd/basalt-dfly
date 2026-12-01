@@ -27,6 +27,9 @@ bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
 
 bool QfnRequest::restore_begin() {
     if (!runtime_.drive.d.usage.empty()) runtime_.sp.route_hist_reset();   // counts this request's prompt rows for the usage seed
+    // --expert-index: this request's windows counted from here; keep=0 gives the routing counts back at its end
+    std::fill(runtime_.drive.d.tally.begin(), runtime_.drive.d.tally.end(), 0.0f);
+    if (!req_keep) usage_kept = runtime_.drive.d.usage;
     // the last request's final commit may still be running on the verifier's stream (set_commit_async):
     // everything below reads, restores or zeroes the session from other streams and the host (the end of the
     // last request waited already; this covers a request that ended on an error path)
