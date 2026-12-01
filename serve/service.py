@@ -127,6 +127,9 @@ class Service:
         # one waiting for the engine ("next"), each {"text", "stop"}; a real request stops them all
         self.drafts: dict[str | None, dict] = {}
         self.drafts_lock = threading.Lock()
+        # the turn drafts take one at a time: the fifo solo, this with --batch (there the engine's control lines are
+        # the requests' turn, and a draft takes them only when nothing waits)
+        self.draft_turn = threading.Lock()
         self.encodes_waiting = 0                        # images and videos waiting for the fifo (status_lock)
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
@@ -1218,10 +1221,10 @@ class Service:
                 getattr(self.engine, "stop_draft", lambda: None)()
             mine["next"] = entry
         res, got = None, False
+        turn = self.draft_turn if getattr(self.engine, "batch", 0) else self.fifo
         try:
-            if not getattr(self.engine, "batch", 0):        # solo: the request turn (batch: the engine's control lines)
-                while not stop.is_set() and not (got := self.fifo.acquire(timeout=0.05)):
-                    pass
+            while not stop.is_set() and not (got := turn.acquire(timeout=0.05)):
+                pass
             try:
                 with self.drafts_lock:
                     if mine["next"] is entry:
@@ -1239,7 +1242,7 @@ class Service:
                 res = read(prompt, stop, session)
             finally:
                 if got:
-                    self.fifo.release()
+                    turn.release()
         finally:
             with self.drafts_lock:
                 if mine["next"] is entry:

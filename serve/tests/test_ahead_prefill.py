@@ -267,6 +267,29 @@ class AheadPrefillServer(unittest.TestCase):
         self.assertEqual(out["status"], "cancelled")
 
 
+class BatchDrafts(AheadPrefillServer):
+    """The same server over an engine running parallel requests (--parallel 2)."""
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.engine = MockEngine(self.tok, "the answer", max_context=4096, batch=2)
+        self.svc = Service(self.engine, self.tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.svc.answer_room = 0
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+
+    def test_a_running_batch_request_makes_a_draft_skip(self):
+        with self.engine.cv:
+            self.engine.busy = 1
+        status, body = self.draft("hello")
+        with self.engine.cv:
+            self.engine.busy = 0
+        self.assertEqual((status, body["status"]), (200, "skipped"))
+        self.assertEqual(self.engine.reads, [])
+
+
 class RouterTurns(unittest.TestCase):
     def test_a_draft_never_queues_and_a_queued_swap_stops_the_loaded_models_draft(self):
         from serve.router import Router
