@@ -22,7 +22,8 @@ from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate, openai_to_messages
 from serve.handler import serve
 from serve.prompt import PromptText
-from serve.service import Service
+from serve.frontend import literal_tags
+from serve.service import DRAFT_END, Service
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,6 +34,11 @@ TOOLS = [{"type": "function", "function": {"name": "bash", "description": "run a
 class TagTokenizer(ByteTokenizer):
     """The byte tokenizer with the thinking and call markers as control tokens, as Qwen's tokenizer has them."""
     SPECIALS = ByteTokenizer.SPECIALS + ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+
+
+class ManyControlsTokenizer(TagTokenizer):
+    """A tokenizer with many reserved control tokens, each with a literal mark of its own."""
+    SPECIALS = TagTokenizer.SPECIALS + [f"<|unused_{i}|>" for i in range(60)]
 
 
 def chat(content: str, system: bool = True) -> list[dict]:
@@ -77,6 +83,16 @@ class DraftRender(unittest.TestCase):
         open_id = self.tok.encode("<tool_call>", parse_special=True)[0]
         tail = draft.ids()[-40:]
         self.assertNotIn(open_id, tail)
+
+    def test_the_end_mark_survives_many_control_marks(self):
+        self.assertNotIn(DRAFT_END, literal_tags([f"<|unused_{i}|>" for i in range(5000)]).values())
+        tok = ManyControlsTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok,
+                      ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        messages, tools, kw = openai_to_messages({"messages": [{"role": "user", "content": "what does </think> do"},
+                                                               {"role": "assistant", "content": "it closes"},
+                                                               {"role": "user", "content": "hello wor"}]})
+        self.assertTrue(svc.render_draft(messages, tools, kw).text.endswith("hello wor"))
 
     def test_images_and_a_last_message_that_is_not_a_user_text_are_refused(self):
         img = [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]

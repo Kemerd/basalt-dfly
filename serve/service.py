@@ -2561,8 +2561,9 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
                if last.get("drafts_offered") is not None else {})}
 
 
-# the end of a draft's text in its render (render_draft): a private-use mark no template writes
-DRAFT_END = "\U000F0E3F"
+# the end of a draft's text in its render (render_draft): the last private-use code point, past every range the literal
+# marks take (frontend.literal_tags and the dialects' own)
+DRAFT_END = "\U0010FFFD"
 
 
 def ahead_reply() -> dict:
