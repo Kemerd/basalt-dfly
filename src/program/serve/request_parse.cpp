@@ -1,5 +1,6 @@
 // src/program/serve/request_parse.cpp - request parse operations.
 #include "request.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/progress.hpp"
 #include "../cli/tokens.hpp"
 #include "logprobs.hpp"
@@ -59,6 +60,8 @@ Flow Request::parse() {
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
+    req_route.clear();   // route=NAME, keep=0|1: the expert index's keys (index_on)
+    req_keep = true;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
         for (;;) {
@@ -102,6 +105,8 @@ Flow Request::parse() {
             else if (key == "ppl_t") req_ppl_t = std::atoi(tok.c_str() + eq + 1);
             else if (key == "score") req_score = std::atoll(tok.c_str() + eq + 1);
             else if (key == "score_top") req_score_top = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "route") req_route = tok.substr(eq + 1);
+            else if (key == "keep") req_keep = std::atoi(tok.c_str() + eq + 1) != 0;
             // unknown keys are skipped: the ids start at the first token without '='
         }
     }
@@ -150,6 +155,14 @@ Flow Request::parse() {
     else if (req_logprobs < -1 || req_logprobs > kMaxTopLogprobs) bad = "logprobs: 0 to 20 alternatives";
     if (bad != nullptr) {
         std::printf("ERR sampling %s\n", bad);
+        return Flow::next;
+    }
+    const char* ibad = nullptr;
+    if ((!req_route.empty() || !req_keep) && !index_on()) ibad = "route, keep: start the engine with --expert-index";
+    else if (!req_route.empty() && !basalt::core::route_name_ok(req_route)) ibad = "route: 1 to 64 of A-Z a-z 0-9 _ -";
+    else if (!req_keep && runtime_.o.batch > 0) ibad = "keep=0: not with --batch";
+    if (ibad != nullptr) {
+        std::printf("ERR %s\n", ibad);
         return Flow::next;
     }
 

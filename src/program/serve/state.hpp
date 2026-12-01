@@ -115,6 +115,11 @@ public:
     virtual void probe_command(const std::string& line, std::string& e) = 0;
     virtual bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) = 0;
     virtual void sleep_command(bool down, std::string& e) = 0;
+    /// PLACE <name> (an expert index): the experts NAME.want asks for, moved into the VRAM tier between requests.
+    virtual void place_command(const std::string& cmd, std::string& e) {
+        (void) cmd;
+        e = "PLACE: start the engine with --expert-index";
+    }
     virtual void between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;
     virtual void solo_draft_back(bool) {}
@@ -427,6 +432,8 @@ public:
     bool halted();
     bool batch_on();
     bool try_next_line(std::string& out);
+    /// Whether a line waits to be dispatched (idle work that gives way to it checks this).
+    bool input_waiting();
 };
 
 }  // namespace basalt::program::serve

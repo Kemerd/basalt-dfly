@@ -161,6 +161,20 @@ Flow Runtime::dispatch() {
         stats_tick(true);   // the cards' expert slots moved
         return Flow::next;
     }
+    // PLACE <name> [top=K] [max=N] [step=N], between requests: a placement in steps, each ended before the next
+    // line or a STOP is looked at.  Reply: a PLACE line, or ERR.
+    if (line == "PLACE" || line.rfind("PLACE ", 0) == 0) {
+        std::string perr;
+        if (batch_on()) perr = "PLACE: not while batch slots are decoding";
+        else {
+            const BusyScope busy_scope("place");
+            place_command(line, perr);
+        }
+        if (!perr.empty()) std::printf("ERR %s\n", perr.c_str());
+        std::fflush(stdout);
+        stats_tick(true);
+        return Flow::next;
+    }
     // SLEEP / WAKE, between requests: the expert cache gives its VRAM back down to its smallest size (every
     // expert keeps a RAM copy and the slot it held is remembered), so the process can be suspended with little
     // VRAM left to save; WAKE maps the cache again and puts each expert back in its slot.  Reply: a VRAM line.

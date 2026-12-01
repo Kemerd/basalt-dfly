@@ -77,7 +77,17 @@ Flow Request::complete() {
             }
         }
     }
+    // keep=0: the request leaves no conversation; the checkpoints it did not add (a shared start) stay
+    if (!req_keep) {
+        runtime_.live.clear();
+        runtime_.live_imgs.clear();
+        runtime_.live_ok = false;
+        runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(),
+                                             [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() > resume; }),
+                              runtime_.checks.end());
+    }
     const DoneCounts dc = done_counts();
+    index_end();
     // the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a cancel
     // stopped it part-way; a read (max_new 0) leaves the last one to the request that continues it
     fresh = std::max<int64_t>(n - resume - (max_new == 0 ? 1 : 0), 0);

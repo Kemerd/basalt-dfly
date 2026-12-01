@@ -54,6 +54,8 @@ protected:
     int req_score_top{};
     int req_clip{};
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
+    std::string req_route{};   ///< route=NAME (an expert index): the request's routing is written to NAME.route there
+    bool req_keep{true};       ///< keep=0 (an expert index): the request leaves no conversation and teaches the tier nothing
     std::vector<float> req_bias{};
     std::string emb_path{};
     std::vector<int64_t> ids{};
@@ -175,6 +177,10 @@ protected:
     virtual Flow complete_begin() { return Flow::proceed; }
     virtual DoneCounts done_counts() { return {}; }
     virtual bool tiers_settle() { return true; }
+    /// Whether route= and keep= are taken (the model's expert index is on).
+    virtual bool index_on() const { return false; }
+    /// Before DONE: route= writes the request's routing; keep=0 gives the tier back what it had.
+    virtual void index_end() {}
     virtual bool admit_draft() { return true; }
     virtual void slot_state_back(int) {}
     virtual bool slot_draft_keep(int) { return true; }
