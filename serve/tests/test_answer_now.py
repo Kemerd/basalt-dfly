@@ -258,14 +258,14 @@ class AnswerNowServer(unittest.TestCase):
         """/props names Basalt and what it offers in one added key; llama.cpp's own fields stay as they were."""
         code, _, props = self.request("/props")
         self.assertEqual(code, 200)
-        self.assertEqual(props["basalt"], {"version": None, "capabilities": ["answer_now", "logprobs", "documents"]})
+        self.assertEqual(props["basalt"], {"version": None, "capabilities": ["answer_now", "logprobs", "documents", "ahead_prefill"]})
         self.assertEqual(set(props), {"default_generation_settings", "total_slots", "model_alias", "chat_template",
                                       "modalities", "models_autoload", "is_sleeping", "chat_template_caps", "basalt"})
         self.engine.info = {"version": "0.4.0"}
         _, _, props = self.request("/props")
         self.assertEqual((props["build_info"], props["basalt"]["version"]), ("basalt 0.4.0", "0.4.0"))
         # "video" while the encoder reads video, and not when it found no FFmpeg
-        base = ["answer_now", "logprobs", "documents"]
+        base = ["answer_now", "logprobs", "documents", "ahead_prefill"]
         for state, caps in (("on FFmpeg 8 (test)", base + ["video"]), ("off no FFmpeg libraries found", base)):
             self.svc.vision = type("V", (), {"video_state": lambda _self, s=state: s})()
             _, _, props = self.request("/props")

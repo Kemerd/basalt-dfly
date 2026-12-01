@@ -123,6 +123,10 @@ class Service:
         self.gbnf_grammar = bool(gbnf_grammar and grammar_engine)
         self.sampling_defaults = dict(sampling_defaults or {})   # the model file's sampling defaults
         self.fifo = threading.Lock()
+        # drafts read ahead (POST /v1/ahead/prefill), per session (None: no session): the one reading ("run") and the
+        # one waiting for the engine ("next"), each {"text", "stop"}; a real request stops them all
+        self.drafts: dict[str | None, dict] = {}
+        self.drafts_lock = threading.Lock()
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}
@@ -1176,6 +1180,96 @@ class Service:
             return kwargs
         return {**kwargs, **effort_kwargs(self.reasoning_effort)}
 
+    def render_draft(self, messages, tools, kwargs) -> PromptText:
+        """The prompt of a chat whose last message (a user's text) is still being written, cut where that text ends:
+        rendered as the request that sends it will be (same tools, effort and literal text), so it is a start of that
+        request's prompt up to the unfinished end. The engine holds back the last word (draft=1)."""
+        if media_of(messages):
+            _refuse_images("a draft read ahead holds no images or videos")
+        last = messages[-1] if messages else None
+        if last is None or last.get("role") != "user" or not isinstance(last.get("content"), str):
+            raise ValueError("messages: a draft's last message must be a user's text")
+        kwargs = self.thinking_kwargs(kwargs)
+        marked = messages[:-1] + [{**last, "content": last["content"] + DRAFT_END}]
+        text, plain = self.render_text(marked, tools, kwargs)
+        cut = text.rfind(DRAFT_END)
+        if cut < 0:
+            raise ValueError("this model's template does not keep the last message's text as written")
+        return PromptText(self.tok, text[:cut], [(a, min(b, cut)) for a, b in plain if a < cut])
+
+    def ahead_prefill(self, prompt: PromptText, cancel, session=None) -> dict:
+        """Read a draft (render_draft) into the conversation so its request reads only what changed; nothing is
+        generated. One draft per session: a newer one replaces a waiting one and stops a reading one it does not
+        extend; a real request stops them all (preempt_drafts). `cancel`: the client left."""
+        out = ahead_reply()
+        read = getattr(self.engine, "read_ahead", None)
+        if read is None or not self._draft_may_run():
+            return out
+        entry = {"text": prompt.text, "stop": threading.Event()}
+        stop = _AnyEvent(cancel, entry["stop"])
+        with self.drafts_lock:
+            mine = self.drafts.setdefault(session, {"run": None, "next": None})
+            if mine["next"] is not None:
+                mine["next"]["stop"].set()
+            run = mine["run"]
+            if run is not None and not prompt.text.startswith(run["text"]):
+                run["stop"].set()
+                getattr(self.engine, "stop_draft", lambda: None)()
+            mine["next"] = entry
+        res, got = None, False
+        try:
+            if not getattr(self.engine, "batch", 0):        # solo: the request turn (batch: the engine's control lines)
+                while not stop.is_set() and not (got := self.fifo.acquire(timeout=0.05)):
+                    pass
+            try:
+                with self.drafts_lock:
+                    if mine["next"] is entry:
+                        mine["next"] = None
+                    if stop.is_set():
+                        out["status"] = "cancelled"
+                        return out
+                    with self.status_lock:
+                        if self.status["queued"]:               # a real request waits for the turn: it goes first
+                            return out
+                    mine["run"] = entry
+                if not self._draft_may_run():
+                    return out
+                self.last_request_at = time.time()
+                res = read(prompt, stop, session)
+            finally:
+                if got:
+                    self.fifo.release()
+        finally:
+            with self.drafts_lock:
+                if mine["next"] is entry:
+                    mine["next"] = None
+                if mine["run"] is entry:
+                    mine["run"] = None
+                if mine["run"] is None and mine["next"] is None and self.drafts.get(session) is mine:
+                    del self.drafts[session]
+        if res is None:
+            return out
+        out.update(status="cancelled" if res["finish"] == "cancel" else "done" if res["read"] > 0 else "skipped",
+                   prompt_tokens=res["prompt_tokens"], reused_tokens=res["reused"], read_tokens=res["read"],
+                   ms=res["ms"])
+        return out
+
+    def _draft_may_run(self) -> bool:
+        """A draft runs only on an engine that is up and awake: it never loads, wakes or waits for one."""
+        return (not self.external_sleep and not self.stopping.is_set() and self.loaded()
+                and not getattr(self.engine, "asleep", False) and not getattr(self.engine, "unloaded", False))
+
+    def preempt_drafts(self) -> None:
+        """A real request is here: every draft gives way, the one reading stops now."""
+        with self.drafts_lock:
+            for mine in self.drafts.values():
+                for entry in (mine["run"], mine["next"]):
+                    if entry is not None:
+                        entry["stop"].set()
+        stop = getattr(self.engine, "stop_draft", None)
+        if stop is not None:
+            stop()
+
     def encode_prompt(self, messages, tools, kwargs, videos=None) -> list[int]:
         """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
@@ -1566,6 +1660,7 @@ class Service:
                 self.waiting[id(wait_key)] = {"api": "anthropic" if path == "/v1/messages" else "openai",
                                               "model": getattr(self.request_ctx, "model", None) or self.model,
                                               "prompt_tokens": len(ids), "started": time.time()}
+        self.preempt_drafts()                           # a draft read ahead gives way at once
         try:
             try:
                 open_gate = yield from self._vram_gate(cancel)   # a queued VRAM resize goes first
@@ -2136,6 +2231,7 @@ class Service:
             if not par:
                 self.waiting[id(wait_key)] = {"api": "completions", "model": self.model,
                                               "prompt_tokens": len(ids), "started": time.time()}
+        self.preempt_drafts()                           # a draft read ahead gives way at once
         try:
             try:
                 open_gate = yield from self._vram_gate(cancel)
@@ -2445,6 +2541,26 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             # draft counts only when reported
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}
+
+
+# the end of a draft's text in its render (render_draft): a private-use mark no template writes
+DRAFT_END = "\U000F0E3F"
+
+
+def ahead_reply() -> dict:
+    """POST /v1/ahead/prefill's answer for a draft nothing was read for; ahead_prefill fills in a read."""
+    return {"object": "ahead.prefill", "status": "skipped", "prompt_tokens": 0, "reused_tokens": 0, "read_tokens": 0,
+            "ms": 0.0}
+
+
+class _AnyEvent:
+    """Set when any of its events is (the client left, or another request took the draft's place)."""
+
+    def __init__(self, *events):
+        self.events = events
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self.events)
 
 
 def _refuse_images(why: str):

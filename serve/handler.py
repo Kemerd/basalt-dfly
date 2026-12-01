@@ -35,7 +35,7 @@ from serve.security import host_allowed, host_names_for, key_matches, origin_all
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.router import Router
-from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES, QUEUE_BEAT_S, Service, _debug_req
+from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES, QUEUE_BEAT_S, Service, _debug_req, ahead_reply
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
 from serve.util.ui_state import UIState, stream_state
@@ -60,7 +60,7 @@ OWN_PAGE_ROUTES = {
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
-CAPABILITIES = ["answer_now", "logprobs", "documents"]
+CAPABILITIES = ["answer_now", "logprobs", "documents", "ahead_prefill"]
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
 # The longest a connection may stay silent before its handler thread gives it up. Without one, a client whose
 # connection died without a close (a laptop sleeping, a link dropping mid-body) left the thread blocked in
@@ -697,6 +697,8 @@ def make_handler(target: Service | Router):
                         self._responses(req)
                     elif path == "/v1/chat/completions":
                         self._openai(req)
+                    elif path == "/v1/ahead/prefill":
+                        self._ahead_prefill(req)
                     elif path == "/v1/completions":
                         self._completions(req)
                     elif path == "/api/v1/generate" or path == "/api/extra/generate/stream":
@@ -881,7 +883,8 @@ def make_handler(target: Service | Router):
             else:
                 self._json(404, responses_error_body(text, "invalid_request_error", "model", "model_not_found"))
 
-        def _openai(self, req):
+        def _openai_request(self, req):
+            """A chat-completions body read and checked before its turn: (messages, tools, kwargs, force, max_new)."""
             messages, tools, kw = openai_to_messages(req)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
             check_format(req.get("response_format"))
@@ -890,6 +893,21 @@ def make_handler(target: Service | Router):
             self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
             checked_return_progress(req)                      # and a return_progress that is not a boolean
             max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
+            return messages, tools, kw, force, max_new
+
+        def _ahead_prefill(self, req):
+            """POST /v1/ahead/prefill: a chat-completions body whose last message is still being typed, read into the
+            conversation ahead of its request. Never queues, loads or swaps a model: busy is "skipped"."""
+            messages, tools, kw, _, _ = self._openai_request(req)
+            prompt = self.svc.render_draft(messages, tools, kw)
+            cancel = self._client_cancel()
+            self.turn = router.join_now(self.svc)
+            if self.turn is None:                            # another model's turn, a swap or a queue: not now
+                return self._json(200, ahead_reply())
+            self._json(200, self.svc.ahead_prefill(prompt, cancel, self._session_id(req)))
+
+        def _openai(self, req):
+            messages, tools, kw, force, max_new = self._openai_request(req)
             self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
             req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
             self._take_turn(bool(req.get("stream")))

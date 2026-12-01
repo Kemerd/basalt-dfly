@@ -11,7 +11,10 @@ Protocol (one line each):
   * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]`, a newline, then nbytes of
     raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text) and answers like a GEN, with
     `PT <n> <max_new>` before the first PP line. `clip=1` cuts max_new to the room the context leaves after the prompt.
-    The slot and batch forms are SGENT and BGENT; the server uses only GENT.
+    The slot and batch forms are SGENT and BGENT; the server uses GENT, and SGENT for a draft.
+  * a read: `GEN 0`, `GENT 0` and `SGEN <slot> 0` read the prompt into the conversation and generate nothing (DONE
+    with 0 tokens; BGEN keeps max_new >= 1). `draft=1` on GENT/SGENT: the text ends in a message still being written,
+    whose unfinished last word the engine holds back. A STOP keeps what the read reached at its last whole window.
   * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...]` + text (the engine tokenizes) or `PROMPTI [img] <ids>` ->
     `PROMPT <handle> <n>` at once, even while a request runs (or `PROMPT ERR <why>`). `PMATCH <handle>` -> `PMATCH
     <handle> <match>:<held> ...`, one pair per slot: the tokens of the prompt the slot's idle conversation continues
@@ -1897,6 +1900,107 @@ class ProcessEngine:
         with self.slot_cv:
             return [{"owner": self.slot_thread[b] if self.slot_busy[b] else None, "held": self.slot_held[b]}
                     for b in range(self.batch)]
+
+    def read_ahead(self, prompt: PromptText, cancel, session=None) -> dict | None:
+        """Read a draft (a chat whose last message is still being written) into the conversation and generate nothing:
+        `GENT 0 draft=1`, the engine holding back the unfinished last word. In --batch, only while no slot runs, as
+        `SGENT` on the session's slot. None when it cannot run now; else {"finish", "prompt_tokens", "reused",
+        "read", "ms"} from its DONE. `cancel` or stop_draft() stops it at once; the conversation keeps what it read."""
+        if not self.alive() or not self.info.get("text_prompt") or not self.can_stop:
+            return None
+        if not getattr(self, "batch", 0):
+            return self._read_ahead(prompt, cancel, None)
+        if not self.info.get("solo_any_slot") or not self.ctl.acquire(blocking=False):
+            return None
+        try:
+            with self.slot_cv:
+                if any(self.slot_busy) or self.waiting or len(self.admission) or getattr(self, "starting", False):
+                    return None
+                mine = [b for b in self.slot_order if session is not None and self.slot_owner.get(b) == session]
+                slot = max(mine, key=lambda b: self.slot_used[b]) if mine else self.pick_slot([0] * self.batch, 1, session)
+                self.slot_busy[slot] = True
+                self.claim_slot(slot, session)
+                self._hold(slot, 0)                     # the read overwrites what the slot held
+                born = self.gen
+            out = None
+            try:
+                out = self._read_ahead(prompt, cancel, slot)
+            finally:
+                with self.slot_cv:
+                    if self.gen == born:
+                        self._hold(slot, out["reused"] + out["read"] if out else 0)
+                        self.slot_used[slot] = time.time()
+                    self.slot_busy[slot] = False
+                    self.slot_cv.notify_all()
+            return out
+        finally:
+            self.ctl.release()
+            with self.slot_cv:
+                self.slot_cv.notify_all()
+
+    def _read_ahead(self, prompt: PromptText, cancel, slot: int | None) -> dict:
+        """Send the draft's read (on `slot`, or solo) and read its lines to the DONE. A STOP the engine took before
+        the request began is lost, so one sent before RESUME is sent again then."""
+        body = prompt.text
+        spans = prompt.byte_spans()
+        plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
+        head = "GENT 0" if slot is None else f"SGENT {slot} 0"
+        with self.wlock:
+            if cancel.is_set():
+                return {"finish": "cancel", "prompt_tokens": 0, "reused": 0, "read": 0, "ms": 0.0}
+            try:
+                self.proc.stdin.write(f"{head} draft=1 {len(body.encode('utf-8'))}{plain}\n{body}")
+                self.proc.stdin.flush()
+            except (OSError, ValueError, AttributeError):
+                raise self._died() from None
+            self._draft_on, self._draft_stops = True, 0
+        silence = float(self.silence_s or 0)
+        allow = silence + PP_CHUNK_MAX / PP_FLOOR_TOK_S if silence else 0.0
+        heard, asked = time.monotonic(), False
+        try:
+            while True:
+                if cancel.is_set() and not asked:
+                    self.stop_draft()
+                    asked = True
+                try:
+                    line = self.lines.get(timeout=0.5)
+                except queue.Empty:
+                    if allow and time.monotonic() - heard >= allow:
+                        raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
+                                           "a draft's read") from None
+                    continue
+                if line is None:
+                    raise self._died()
+                heard = time.monotonic()
+                if line.startswith("RESUME ") and self._draft_stops:
+                    self.stop_draft()
+                elif line.startswith("ERR"):
+                    raise request_err(line[4:].strip(), prompt.explain(line[4:].strip()))
+                elif line.startswith("DONE"):
+                    f = line.split()
+                    try:
+                        return {"finish": f[5], "prompt_tokens": int(f[2]), "reused": int(f[8]),
+                                "read": int(f[14]), "ms": float(f[3])}
+                    except (IndexError, ValueError):
+                        raise EngineError(f"the engine's reply to a draft was not understood: {line}") from None
+        finally:
+            with self.wlock:
+                self._draft_on = False
+
+    def stop_draft(self) -> None:
+        """Stop a running draft's read now (STOP), ahead of a request that needs the engine; nothing when none runs."""
+        lock = getattr(self, "wlock", None)
+        if lock is None:
+            return
+        with lock:
+            if not getattr(self, "_draft_on", False):
+                return
+            self._draft_stops += 1
+            try:
+                self.proc.stdin.write("STOP\n")
+                self.proc.stdin.flush()
+            except (OSError, ValueError, AttributeError):
+                pass                                    # the pipe is gone: the read's own loop sees the end
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
         """Yield token ids, and None as a 10 s heartbeat while the engine is quiet. An early-leaving consumer or

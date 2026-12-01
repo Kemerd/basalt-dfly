@@ -33,10 +33,40 @@ class MockEngine:
                                                                                  else script)]
         self.script, self.turns = self.scripts[0], 0
         self.last_prompt: list[int] = []
+        self.reads: list[str] = []                      # the text of each draft read ahead, in order
+        self.read_s = 0.0                               # how long a draft's read takes
+        self.reading = threading.Event()                # set while a draft reads
+        self.draft_stops = 0                            # stop_draft() calls that found a draft reading
+        self._draft_stop = threading.Event()
 
     def queue_depth(self) -> int:
         with self.cv:
             return len(self.admission)
+
+    def read_ahead(self, prompt, cancel, session=None):
+        """A draft's read (ProcessEngine.read_ahead): `read_s` long, stopped by `cancel` or stop_draft(); None while
+        a batch request runs."""
+        with self.cv:
+            if self.batch and self.busy:
+                return None
+        self.reads.append(prompt.text)
+        n = len(prompt.ids())
+        self._draft_stop.clear()
+        self.reading.set()
+        try:
+            end = time.monotonic() + self.read_s
+            while time.monotonic() < end:
+                if cancel.is_set() or self._draft_stop.is_set():
+                    return {"finish": "cancel", "prompt_tokens": n, "reused": 0, "read": 0, "ms": 1.0}
+                time.sleep(0.005)
+            return {"finish": "stop", "prompt_tokens": n, "reused": 0, "read": n - 1, "ms": 1.0}
+        finally:
+            self.reading.clear()
+
+    def stop_draft(self):
+        if self.reading.is_set():
+            self.draft_stops += 1
+            self._draft_stop.set()
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):   # one script: a session picks no slot
         if not self.batch:

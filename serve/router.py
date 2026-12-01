@@ -141,7 +141,23 @@ class Router:
                 self.queue.append(turn)
                 self._start_worker()
                 self.cv.notify_all()
+            current = self.current
+        preempt = getattr(current, "preempt_drafts", None) if current is not svc else None
+        if turn.state == WAITING and preempt is not None:
+            preempt()                                   # a draft holding the loaded model's turn gives way to a swap
         return turn
+
+    def join_now(self, svc) -> Turn | None:
+        """A turn for `svc` only when join() would grant it at once (its model loaded, nothing waiting); else None:
+        nothing is queued, loaded or swapped for it."""
+        with self.cv:
+            if (self.stopping or self.external_sleep is not None or self._sleep_control or self.current is not svc
+                    or self.swap or self._unloading or self.queue):
+                return None
+            turn = Turn(svc)
+            turn.state = GRANTED
+            self.running += 1
+            return turn
 
     def preload(self, svc) -> None:
         """Load `svc` through the queue, with no request behind it."""
