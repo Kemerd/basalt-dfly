@@ -319,6 +319,48 @@ class RouterTurns(unittest.TestCase):
         router.leave(waiting)
         router.leave(turn)
 
+    def test_gpu_control_and_an_unload_stop_a_draft_instead_of_answering_busy(self):
+        from serve.router import Router
+        tok = ByteTokenizer()
+        a, b = (Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"),
+                        model_name=n) for n in ("A", "B"))
+        router = Router([a, b])
+        router.current = a
+        messages, _, kw = openai_to_messages({"messages": [{"role": "user", "content": "Hello th"}]})
+        a.engine.read_s = 10.0
+
+        def draft():
+            turn, out = router.join_now(a), {}
+
+            def go():
+                try:
+                    out.update(a.ahead_prefill(a.render_draft(messages, None, kw), threading.Event(), None))
+                finally:
+                    router.leave(turn)
+            t = threading.Thread(target=go)
+            t.start()
+            end = time.monotonic() + 5
+            while not a.engine.reading.is_set():
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.005)
+            return t, out
+
+        t, out = draft()
+        with mock.patch.object(a, "sleep", return_value="asleep"):
+            self.assertEqual(router.sleep_control(), "asleep")
+        t.join(5)
+        self.assertEqual(out["status"], "cancelled")
+        self.assertIsNone(router.join_now(a))              # GPU control is held: no draft
+        router.external_sleep = None
+        router.current = a
+        t, out = draft()
+        a.engine.unload = lambda: None                     # an engine that can unload
+        with mock.patch.object(a, "unload", return_value="unloaded"):
+            self.assertEqual(router.unload(a), "unloaded")
+        t.join(5)
+        self.assertEqual(out["status"], "cancelled")
+        self.assertEqual((router.running, router.drafting), (0, 0))
+
 
 FAKE = r'''
 import sys
