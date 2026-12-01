@@ -228,8 +228,9 @@ struct ConversationImageKey {
 };
 
 struct ConversationCheckpoint {
-    /// What took the checkpoint: the end of a prompt, a fixed stride inside a long one, or the end of the system prompt.
-    enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2 };
+    /// What took the checkpoint: the end of a prompt, a fixed stride inside a long one, the end of the system prompt, or a
+    /// read that generated nothing (a draft of a message still being written), which leaves before any other kind.
+    enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2, kDraft = 3 };
     Source source = kTurnEnd;
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;

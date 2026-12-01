@@ -85,7 +85,8 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
     for (ConvCheckpoint& c : checks)
         if ((int64_t) c.ids.size() == to) {   // a turn end or the root outranks a stride that landed on it
             c.used = ++check_clock;
-            if (source > c.source) c.source = source;
+            // a draft outranks nothing, and anything else outranks a draft
+            if (source != ConvCheckpoint::kDraft && (c.source == ConvCheckpoint::kDraft || source > c.source)) c.source = source;
             return true;
         }
     return false;
@@ -93,12 +94,23 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
 
 void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
+    const auto draft = [](const ConvCheckpoint& k) { return k.source == ConvCheckpoint::kDraft; };
+    if (draft(c)) {   // a draft's checkpoint replaces the one an earlier draft of the conversation took
+        if (std::any_of(checks.begin(), checks.end(), [&](const ConvCheckpoint& k) { return draft(k) && ckd_inflight(k.state_a.data()); }))
+            ckd_finish();
+        checks.erase(std::remove_if(checks.begin(), checks.end(), draft), checks.end());
+    }
     checks.push_back(std::move(c));
     while ((int) checks.size() > o.prompt_cache) {
-        std::vector<uint64_t> stamps;
-        stamps.reserve(checks.size());
-        for (const ConvCheckpoint& k : checks) stamps.push_back(k.used);
-        const size_t victim = basalt::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache);
+        std::vector<std::vector<uint64_t>> stamps(1);
+        std::vector<std::vector<uint8_t>> drafts(1);
+        for (const ConvCheckpoint& k : checks) {
+            stamps[0].push_back(k.used);
+            drafts[0].push_back(draft(k) ? 1 : 0);
+        }
+        const auto first = basalt::program::conv_cache::draft_victim(stamps, drafts);
+        const size_t victim = first.first == 0 ? first.second
+            : basalt::program::conv_cache::eviction_victim(stamps[0].data(), stamps[0].size(), o.prompt_cache);
         if (ckd_inflight(checks[victim].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
             continue;
@@ -232,18 +244,22 @@ void Runtime::trim_check_pool() {
         if (solo_out != nullptr) chains.push_back(&solo_out->checks);
         for (BSlot& s : bs) chains.push_back(&s.checks);
         std::vector<std::vector<uint64_t>> stamps(chains.size());
+        std::vector<std::vector<uint8_t>> drafts(chains.size());
         size_t held = 0;
         uint64_t held_bytes = 0;
         for (size_t i = 0; i < chains.size(); ++i) {
             for (const ConvCheckpoint& k : *chains[i]) {
                 stamps[i].push_back(k.used);
+                drafts[i].push_back(k.source == ConvCheckpoint::kDraft ? 1 : 0);
                 held_bytes += state_bytes(k);
             }
             held += chains[i]->size();
         }
         const size_t most = basalt::program::conv_cache::pool_most(o.prompt_cache, o.batch);
         if (held <= most && (check_bytes == 0 || held_bytes <= check_pool * check_bytes)) return;
-        const auto [chain, at] = basalt::program::conv_cache::pool_victim(stamps);
+        std::pair<size_t, size_t> pick = basalt::program::conv_cache::draft_victim(stamps, drafts);
+        if (pick.first == chains.size()) pick = basalt::program::conv_cache::pool_victim(stamps);
+        const auto [chain, at] = pick;
         std::vector<ConvCheckpoint>& ch = *chains[chain];
         if (ckd_inflight(ch[at].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again

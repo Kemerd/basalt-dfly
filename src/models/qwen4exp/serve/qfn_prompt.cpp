@@ -81,13 +81,11 @@ void QfnRequest::limit_parts() {
 }
 
 Flow QfnRequest::read_to(int64_t to) {
-    const auto source_at = [&](int64_t t) {
-        return t == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd;
-    };
     runtime_.err.clear();
     const bool win = windows_ok(at, to);
     int64_t rto = to;
-    if (win && to == n - 1 && !part_checkpoint(to) && ppl == nullptr && gguard == nullptr) {
+    // a read (max_new 0) has no first window to fold the tail into: it reads to the last token
+    if (win && to == n - 1 && !part_checkpoint(to) && ppl == nullptr && gguard == nullptr && max_new > 0) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
         if (!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) { rto = p0; fold_p0 = p0; }
     }
@@ -155,7 +153,7 @@ Flow QfnRequest::read_to(int64_t to) {
     at = to;
     resumed_chunk = 0;   // the later parts are planned as the read they continue planned them
     runtime_.ov_post = nullptr;
-    if (part_checkpoint(to) && !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.batch_on(), source_at(to))) {
+    if (part_checkpoint(to) && !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.batch_on(), part_source(to))) {
         std::printf("ERR saving a conversation checkpoint failed%s\n", runtime_.ckpt_why.c_str());
         return Flow::error;
     }

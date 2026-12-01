@@ -14,13 +14,15 @@
 //      newest point stays, as before);
 //   5. the policy is pure: the same stamps, the same victim;
 //   6. a pool shared by every chain: sized by its bytes, never past what the chains can hold, and its victim the least
-//      recently used checkpoint across the chains, a chain's root only when nothing else is left.
+//      recently used checkpoint across the chains, a chain's root only when nothing else is left;
+//   7. a draft's checkpoint (a read of a message still being written) leaves before any other kind.
 #include "basalt/program/conv_cache.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
+using basalt::program::conv_cache::draft_victim;
 using basalt::program::conv_cache::eviction_victim;
 using basalt::program::conv_cache::pool_checkpoints;
 using basalt::program::conv_cache::pool_victim;
@@ -84,6 +86,15 @@ int main() {
         check(r.first == 2 && r.second == 0, "only roots left: the least recently used root");
         const auto e = pool_victim({{}, {}});
         check(e.first == 2, "every chain empty: none");
+    }
+    {
+        const std::vector<std::vector<uint64_t>> chains = {{1, 2, 30, 4}, {5, 40}};
+        const auto d = draft_victim(chains, {{0, 0, 1, 0}, {0, 1}});
+        check(d.first == 0 && d.second == 2, "drafts first: the least recently used draft, however new its stamp");
+        const auto root = draft_victim({{7, 8}}, {{1, 0}});
+        check(root.first == 0 && root.second == 0, "a draft at the chain's start is no pinned root");
+        const auto none = draft_victim(chains, {{0, 0, 0, 0}, {0, 0}});
+        check(none.first == chains.size(), "no draft: the usual policy chooses");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

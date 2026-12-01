@@ -48,9 +48,11 @@ bool Request::leave_in_slot() {
 Flow Request::complete() {
     decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     if (const Flow flow = complete_begin(); flow != Flow::proceed) return flow;
-    if (!cancelled) {
-        // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
-        // (the checkpoints taken while reading it are still good)
+    // a prompt stopped halfway between two chunks leaves nothing to continue from (the checkpoints taken while reading
+    // it are still good); one stopped after a committed window holds what it read, as a decode leaves it
+    const bool kept_read = cancelled && stopped_at >= 0 && yielded_at < 0;
+    if (kept_read) consumed.assign(ids32.begin(), ids32.begin() + stopped_at);
+    if (!cancelled || kept_read) {
         runtime_.live.swap(consumed);
         runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, (int64_t) runtime_.live.size());
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
@@ -58,7 +60,7 @@ Flow Request::complete() {
     runtime_.ckd_finish();
     // A stopped solo read still owns the cells before its completed checkpoints. Rewind its running state
     // before caching the slot, rather than dropping those checkpoints with an invalid live conversation.
-    if (cancelled && solo_req && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
+    if (cancelled && !kept_read && solo_req && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
             if (!checkpoint_mount(*c)) {
                 basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",

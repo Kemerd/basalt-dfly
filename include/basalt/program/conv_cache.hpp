@@ -43,6 +43,21 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
     return v;
 }
 
+/// The checkpoint to drop before `eviction_victim` or `pool_victim` choose: the least recently used one a draft took (a
+/// read of a message still being written), so a draft never costs another kind its place.  `chains[c]` are chain c's
+/// stamps and `drafts[c][i]` marks a draft's; {chains.size(), 0} when no chain holds one.
+inline std::pair<size_t, size_t> draft_victim(const std::vector<std::vector<uint64_t>>& chains,
+                                              const std::vector<std::vector<uint8_t>>& drafts) {
+    size_t vc = chains.size(), vi = 0;
+    for (size_t c = 0; c < chains.size() && c < drafts.size(); ++c)
+        for (size_t i = 0; i < chains[c].size() && i < drafts[c].size(); ++i)
+            if (drafts[c][i] && (vc == chains.size() || chains[c][i] < chains[vc][vi])) {
+                vc = c;
+                vi = i;
+            }
+    return {vc, vi};
+}
+
 /// The most checkpoints the chains can hold together: `prompt_cache` in the solo chain and in a batch slot's request, two
 /// in every other slot (`slots` 0: the solo chain alone).
 /// The checkpoints every chain of a server holds together (the solo session's and every batch slot's) under a pool of

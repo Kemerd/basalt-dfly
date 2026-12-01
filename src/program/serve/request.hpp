@@ -127,11 +127,17 @@ protected:
     struct DoneCounts { int64_t hits = 0, lookups = 0, ram_blobs = 0, file_blobs = 0; double file_mb = 0; int64_t offloaded = 0; };
     int64_t yielded_at{};
     int yielded_slot{};
+    /// A read stopped where the session is whole, after a committed window: the prompt tokens it holds there, else -1.
+    int64_t stopped_at{-1};
     int64_t turn_at{};
     int64_t root_at{};
     int64_t media_at{};
     /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the turn.
     bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at; }
+    /// What that checkpoint is: the root, else a turn's, or a draft's when the request generates nothing.
+    ConvCheckpoint::Source part_source(int64_t to) const {
+        return to == root_at ? ConvCheckpoint::kRoot : max_new == 0 ? ConvCheckpoint::kDraft : ConvCheckpoint::kTurnEnd;
+    }
     int64_t at{};
     int64_t fold_p0{};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,

@@ -197,8 +197,9 @@ Flow Request::parse() {
             ids_ok = cli::parse_i64_list(endp, ids, pe);
         }
     }
-    if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !ids_ok || ids.empty()) {
-        const char* why = !pe.empty() ? pe.c_str() : (max_new >= 1 && ids_ok && ids.empty() ? "prompt is empty" : "max_new");
+    // max_new 0: a read - the prompt goes into the session and nothing is generated
+    if (max_new < 0 || endp == nullptr || (geni && emb_path.empty()) || !ids_ok || ids.empty()) {
+        const char* why = !pe.empty() ? pe.c_str() : (max_new >= 0 && ids_ok && ids.empty() ? "prompt is empty" : "max_new");
         std::printf("ERR bad request: %s\n", why);
         return Flow::next;
     }
