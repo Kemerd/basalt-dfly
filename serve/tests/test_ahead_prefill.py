@@ -297,6 +297,9 @@ class AheadPrefillServer(unittest.TestCase):
             self.assertEqual((out["body"]["status"], self.engine.draft_stops), ("done", 0))
 
     def test_a_read_a_request_waits_for_is_stopped_past_the_bound(self):
+        """The read goes on until the bound, then ends through it, not through stop_draft()."""
+        if self.engine.batch:
+            self.skipTest("--parallel takes no read over")
         self.engine.takes_text = True
         self.engine.read_s = 10.0
         t, out = self.in_background("Hello th")
@@ -305,8 +308,10 @@ class AheadPrefillServer(unittest.TestCase):
         with mock.patch("serve.service.ADOPT_WAIT_S", 0.3):
             status, _ = self.real("Hello there")
         t.join(10)
-        self.assertLess(time.monotonic() - start, 5)
-        self.assertEqual((status, out["body"]["status"]), (200, "cancelled"))
+        took = time.monotonic() - start
+        self.assertGreaterEqual(took, 0.3)
+        self.assertLess(took, 5)
+        self.assertEqual((status, out["body"]["status"], self.engine.draft_stops), (200, "cancelled", 0))
 
     def test_a_draft_still_waiting_to_read_is_dropped_not_adopted(self):
         self.engine.takes_text = True
