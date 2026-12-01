@@ -1,0 +1,36 @@
+# Reading ahead while the user types
+
+`POST /v1/ahead/prefill` reads a chat that is still being written into its conversation and generates nothing. A chat
+client sends the draft as the user types, so the request that finally sends the message has only its last few tokens
+left to read.
+
+- **Body:** exactly a `/v1/chat/completions` body, checked by the same code, with the same API key and the same
+  [session header](../running.md#session-affinity). The last message is the one being written: a user's text, no images
+  (a 400). Sampling fields are checked and otherwise ignored; nothing is sampled.
+- **What is read:** the prompt as the real request renders it (tools, system prompt, reasoning effort and all), cut
+  where the draft's text ends. The engine holds back the unfinished last word, and the whitespace before it, since the
+  finished message may spell it with other tokens.
+- **Reply:** `200 {"object": "ahead.prefill", "status": "done", "prompt_tokens": N, "reused_tokens": R, "read_tokens":
+  N-R-1, "ms": T}`. `prompt_tokens` counts the draft after the hold, `reused_tokens` what the conversation already
+  held, `read_tokens` what this call read, `ms` the engine's read time. The prompt's last token is read by the request
+  that follows, as with any prompt.
+- **`"skipped"`:** nothing was read. The draft adds nothing readable, or the model is not loaded, asleep, swapping or
+  busy with another model's turn. A draft never loads, wakes or queues a model. With `--parallel` 2 or more a draft runs
+  only while no slot is busy, on its session's slot.
+- **`"cancelled"`:** the read was stopped. The conversation keeps what it read up to that point.
+
+## Who goes first
+
+- **One draft per session.** A newer draft replaces one still waiting. It stops one that is reading only when its text
+  does not extend that one's; otherwise it waits for it to finish.
+- **Real requests win.** Any chat, messages, responses or raw completion request stops every draft at once, then takes
+  its turn as usual. A client that hangs up stops its own draft.
+- **Checkpoints.** A draft's conversation checkpoints are the first to go when the cache is full, they never push out
+  the end of a real turn, and a newer draft's checkpoint replaces the older one.
+
+```sh
+curl -s localhost:8080/v1/ahead/prefill -H 'Content-Type: application/json' -H 'x-session-id: chat-42' \
+  -d '{"model": "basalt", "messages": [{"role": "user", "content": "How do I count the li"}]}'
+```
+
+`/props` lists `"ahead_prefill"` in `basalt.capabilities` ([detecting Basalt](sampling.md#detecting-basalt)).
