@@ -127,6 +127,7 @@ class Service:
         # one waiting for the engine ("next"), each {"text", "stop"}; a real request stops them all
         self.drafts: dict[str | None, dict] = {}
         self.drafts_lock = threading.Lock()
+        self.encodes_waiting = 0                        # images and videos waiting for the fifo (status_lock)
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}
@@ -1229,7 +1230,7 @@ class Service:
                         out["status"] = "cancelled"
                         return out
                     with self.status_lock:
-                        if self.status["queued"]:               # a real request waits for the turn: it goes first
+                        if self.status["queued"] or self.encodes_waiting:   # a real request waits: it goes first
                             return out
                     mine["run"] = entry
                 if not self._draft_may_run():
@@ -1405,7 +1406,7 @@ class Service:
         """The request's images and videos read and encoded into one embeddings file in prompt order
         (self.embeddings.path); per item its result: an image's token count, a video's VideoRows."""
         if videos and getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
-            with self.fifo:
+            with self._media_turn():
                 self.ensure_loaded()
         if videos:
             self._video_state_check()
@@ -1434,7 +1435,7 @@ class Service:
             self.images_waiting += held
         try:
             # encode under the fifo: the encoder and a running engine must not use the GPU together
-            with self.fifo:
+            with self._media_turn():
                 if getattr(self.vision, "in_engine", False) or self._vision_down():
                     self.ensure_loaded()
                 try:
@@ -1452,6 +1453,22 @@ class Service:
         finally:
             with self.images_lock:
                 self.images_waiting -= held
+
+    @contextlib.contextmanager
+    def _media_turn(self):
+        """The fifo for an image or video encode: a draft read ahead gives way to it, and none starts while it waits."""
+        with self.status_lock:
+            self.encodes_waiting += 1
+        try:
+            self.preempt_drafts()
+            self.fifo.acquire()
+        finally:
+            with self.status_lock:
+                self.encodes_waiting -= 1
+        try:
+            yield
+        finally:
+            self.fifo.release()
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""

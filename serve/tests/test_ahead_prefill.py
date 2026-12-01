@@ -162,6 +162,36 @@ class AheadPrefillServer(unittest.TestCase):
         status, body = self.draft("hello")
         self.assertEqual((status, body["status"], body["reused_tokens"], body["read_tokens"]), (200, "skipped", 8, 0))
 
+    def test_a_queued_request_or_media_goes_before_a_draft(self):
+        self.svc.fifo.acquire()                           # a request runs; another is queued behind it
+        with self.svc.status_lock:
+            self.svc.status["queued"] += 1
+        t, out = self.in_background("hello")
+        time.sleep(0.2)
+        self.svc.fifo.release()
+        t.join(5)
+        with self.svc.status_lock:
+            self.svc.status["queued"] -= 1
+        self.assertEqual(out["body"]["status"], "skipped")
+        with self.svc.status_lock:                        # an image waiting for its encode
+            self.svc.encodes_waiting += 1
+        status, body = self.draft("hello")
+        with self.svc.status_lock:
+            self.svc.encodes_waiting -= 1
+        self.assertEqual(body["status"], "skipped")
+        self.assertEqual(self.engine.reads, [])
+
+    def test_an_encode_stops_a_draft_and_takes_the_turn(self):
+        self.engine.read_s = 10.0
+        t, out = self.in_background("Hello th")
+        self.wait_reads(1)
+        start = time.monotonic()
+        with self.svc._media_turn():
+            self.assertLess(time.monotonic() - start, 5)
+        t.join(5)
+        self.assertEqual(out["body"]["status"], "cancelled")
+        self.assertEqual(self.svc.encodes_waiting, 0)
+
     def test_the_latest_draft_wins(self):
         self.engine.read_s = 0.4
         a, ra = self.in_background("Hello there")
