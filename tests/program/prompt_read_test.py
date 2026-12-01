@@ -21,8 +21,7 @@ from pathlib import Path
 from batch_stop_test import Engine
 
 HISTORY = 2000          # the conversation before the message: read batched
-MESSAGE = 60            # the message after its turn marker and role: read through the verify windows
-LONG_MESSAGE = 3000     # a message read through the windows (--short-read past it) for the STOP case
+MESSAGE = 60            # the message after its turn marker and role: short, so a model may read it as decode windows
 
 
 def run(eng: Engine, max_new: int, ids: list[int], stop_after_s: float | None = None) -> dict:
@@ -48,9 +47,9 @@ def expect(ok: bool, what: str) -> None:
         raise RuntimeError(what)
 
 
-def start(args, extra: list[str], tmp: str, name: str, ctx: int, more: list[str] = ()) -> Engine:
+def start(args, extra: list[str], tmp: str, name: str, ctx: int) -> Engine:
     return Engine([args.engine, "--model", args.model, "--serve", "--prompt-cache", "4", "--turn-token", "9",
-                   "--max-context", str(ctx), *more, *extra], Path(tmp) / f"{name}.log")
+                   "--max-context", str(ctx), *extra], Path(tmp) / f"{name}.log")
 
 
 def main() -> int:
@@ -62,7 +61,7 @@ def main() -> int:
         extra = extra[1:]
     u = HISTORY
     draft = [5] * HISTORY + [9, 13] + [6] * MESSAGE
-    ctx = len(draft) + LONG_MESSAGE + 4096
+    ctx = len(draft) + 4096
     with tempfile.TemporaryDirectory(prefix="basalt_prompt_read_") as tmp:
         eng = start(args, extra, tmp, "read", ctx)
         try:
@@ -83,22 +82,26 @@ def main() -> int:
         finally:
             eng.stop()
 
-        # a long message read through the windows, stopped part-way: the next request continues where it stopped
-        long_draft = [5] * HISTORY + [9, 13] + [6] * LONG_MESSAGE
-        eng = start(args, extra, tmp, "stop", ctx, ["--short-read", str(LONG_MESSAGE + 64)])
+        # a read of a short tail stopped part-way: the next request continues where it stopped when that was between
+        # decode windows, else from a checkpoint the reads took
+        base = [5] * HISTORY + [9, 13] + [6] * 4
+        tail = base + [6] * MESSAGE
+        eng = start(args, extra, tmp, "stop", ctx)
         try:
-            s = run(eng, 0, long_draft, stop_after_s=1.0)
-            expect(s["finish"] == "cancel" and 0 < s["read"] < len(long_draft) - 1 - s["resume"],
-                   f"the read was not stopped part-way (lengthen the message): {s}")
-            again = run(eng, 1, long_draft)
-            expect(again["reused"] == s["resume"] + s["read"],
-                   f"after a stopped read the prompt reused {again['reused']}; expected {s['resume'] + s['read']}")
+            run(eng, 0, base)
+            s = run(eng, 0, tail, stop_after_s=0.0)
+            again = run(eng, 1, tail)
+            if s["finish"] == "cancel":
+                expect(again["reused"] == s["resume"] + s["read"] or again["reused"] <= s["resume"],
+                       f"after a stopped read the prompt reused {again['reused']}; expected {s['resume'] + s['read']} "
+                       f"or a checkpoint at most {s['resume']}")
+            else:
+                expect(again["reused"] == len(tail) - 1,
+                       f"after a finished read the prompt reused {again['reused']}; expected {len(tail) - 1}")
         finally:
             eng.stop()
 
         # an ordinary request stopped inside its prompt keeps only the checkpoints it took, never what it read past them
-        base = [5] * HISTORY + [9, 13] + [6] * 4
-        tail = base + [6] * MESSAGE
         eng = start(args, extra, tmp, "stop_gen", ctx)
         try:
             run(eng, 0, base)

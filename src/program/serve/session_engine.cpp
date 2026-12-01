@@ -1319,7 +1319,11 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         at += keep;
         runtime_.pp_reached = std::max(runtime_.pp_reached, at);
         progress_line("PP", at);
-        if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+        if (runtime_.halted()) {   // a read keeps the windows it committed: the session holds them as a decode would
+            if (max_new == 0) stopped_at = at;
+            cancelled = true;
+            return Flow::quit;
+        }
     }
     return Flow::proceed;
 }
