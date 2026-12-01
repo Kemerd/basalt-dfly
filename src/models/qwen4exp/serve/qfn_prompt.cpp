@@ -84,8 +84,7 @@ Flow QfnRequest::read_to(int64_t to) {
     runtime_.err.clear();
     const bool win = windows_ok(at, to);
     int64_t rto = to;
-    // a read (max_new 0) has no first window to fold the tail into: it reads to the last token
-    if (win && to == n - 1 && !part_checkpoint(to) && ppl == nullptr && gguard == nullptr && max_new > 0) {
+    if (win && to == n - 1 && !part_checkpoint(to) && ppl == nullptr && gguard == nullptr) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
         if (!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) { rto = p0; fold_p0 = p0; }
     }
