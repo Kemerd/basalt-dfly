@@ -298,6 +298,27 @@ class AheadPrefillServer(unittest.TestCase):
         else:
             self.assertEqual((out["body"]["status"], self.engine.draft_stops), ("done", 0))
 
+    def test_messages_and_responses_requests_follow_the_draft_they_extend_too(self):
+        if self.engine.batch:
+            self.skipTest("--parallel takes no read over")
+        self.engine.takes_text = True
+        bodies = {"/v1/messages": {"model": "basalt", "max_tokens": 8,
+                                   "messages": [{"role": "user", "content": "Hello there"}]},
+                  "/v1/responses": {"model": "basalt", "max_output_tokens": 8, "input": "Hello there"}}
+        for i, (path, body) in enumerate(bodies.items()):
+            with self.subTest(path=path):
+                self.engine.read_s = 10.0
+                t, out = self.in_background("Hello th")
+                self.wait_reads(i + 1)
+                real = {}
+                r = threading.Thread(target=lambda: real.update(status=self.post(path, body, {"x-session-id": "s1"})[0]))
+                r.start()
+                self.wait_taken_over()
+                self.engine.read_s = 0.0
+                r.join(10)
+                t.join(10)
+                self.assertEqual((out["body"]["status"], real["status"], self.engine.draft_stops), ("done", 200, 0))
+
     def test_a_read_a_request_waits_for_is_stopped_past_the_bound(self):
         """The read goes on until the bound, then ends through it, not through stop_draft()."""
         if self.engine.batch:

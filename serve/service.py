@@ -1266,10 +1266,10 @@ class Service:
                 and not getattr(self.engine, "asleep", False) and not getattr(self.engine, "unloaded", False))
 
     def preempt_drafts(self, session=None, text: str | None = None) -> None:
-        """A real request is here: every draft gives way, the one reading stops now. On a solo engine a chat request
-        whose prompt `text` extends the draft its own session is reading lets that read end (within ADOPT_WAIT_S) and
-        continues from it, as it would read that much itself; from then on the read is that request's, and no other
-        request or draft stops it. A draft still waiting to read is dropped."""
+        """A real request is here: every draft gives way, the one reading stops now. On a solo engine a request whose
+        rendered prompt `text` (chat, messages, responses) extends the draft its own session is reading lets that read
+        end (within ADOPT_WAIT_S) and continues from it, as it would read that much itself; from then on the read is
+        that request's, and no other request or draft stops it. A draft still waiting to read is dropped."""
         adopt = text is not None and not getattr(self.engine, "batch", 0)
         kept = False
         with self.drafts_lock:

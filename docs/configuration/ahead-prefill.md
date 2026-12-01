@@ -26,14 +26,15 @@ left to read.
 
 - **One draft per session.** A newer draft replaces one still waiting. It stops one that is reading only when its text
   does not extend that one's and no request has taken that read over; otherwise it waits for it to finish.
-- **Real requests win.** Any chat, messages, responses or raw completion request, and any image or video encode,
-  stops every draft at once, then takes its turn as usual. So do `POST /sleep` and an unload (`POST /unload`,
-  `/v1/unload`). A client that hangs up stops its own draft.
-- **The request that sends a draft follows it.** A chat request whose prompt extends the draft its own session is
-  reading lets that read end, up to 30 s, and then reads only what is left, since stopping it would only make the
-  request read the same tokens again. From then on the read is that request's: its draft's client hanging up, a
-  newer draft and other requests leave it to end. That session's draft still waiting is dropped. With `--parallel` 2
-  or more the read stops as above.
+- **Real requests win.** A raw completion (`/v1/completions`, the KoboldCpp generate routes), an image or video
+  encode, and a chat, messages or responses request that does not extend its session's reading draft stop every draft
+  at once, but for a read a request has taken over (below), then take their turn as usual. So do `POST /sleep` and an
+  unload (`POST /unload`, `/v1/unload`). A client that hangs up stops its own draft.
+- **The request that sends a draft follows it.** A chat, messages or responses request whose prompt extends the draft
+  its own session is reading lets that read end, up to 30 s, and then reads only what is left, since stopping it would
+  only make the request read the same tokens again. From then on the read is that request's: its draft's client
+  hanging up, a newer draft and other requests leave it to end. That session's draft still waiting is dropped. With
+  `--parallel` 2 or more the read stops as above.
 - **Checkpoints.** A draft checkpoints where its message begins and, once read, where it ends, so a request in between
   that takes the conversation elsewhere costs the next draft nothing. Draft checkpoints are the first to go when the
   cache is full, they never push out the end of a real turn, and a newer draft's replace the older ones. A draft of a
