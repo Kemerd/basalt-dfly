@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A draft's checkpoint never takes a turn's place in the chain (`--serve --prompt-cache 2`), and a finished draft's
 end keeps a checkpoint of its own beside the one where its message begins (`--prompt-cache 6`: the root, a turn, both
-draft checkpoints and a side request's turn fit).
+draft checkpoints and a side request's turn fit), and a draft of a chat's first message leaves the root a new chat with
+the same system prompt reuses.
 
     draft_checkpoint_test.py ENGINE MODEL.basalt [ENGINE ARGS...]
 
@@ -72,6 +73,24 @@ def main() -> int:
             expect(n2["reused"] == e1, f"the next draft reused {n2['reused']}; expected the last draft's end {e1}")
             div = run(eng, 1, msg + [8] * 30)                   # a message that diverges where it begins
             expect(div["reused"] == u, f"a diverging message reused {div['reused']}; expected U {u}")
+        finally:
+            eng.stop()
+
+        # a chat drafted from its first message: where that message begins is the root (a system prompt past
+        # --prompt-cache-root), and it stays when the chat's next draft takes a checkpoint of its own
+        system = [5] * 2100
+        m1 = system + [9, 13] + [6] * 40
+        real1 = m1 + [6] * 5 + [9, 14]
+        next_draft = real1 + [7] * 4 + [9, 13] + [6] * 30
+        eng = Engine([args.engine, "--model", args.model, "--serve", "--prompt-cache", "4", "--turn-token", "9",
+                      "--max-context", str(len(next_draft) + 4096), *extra], Path(tmp) / "engine_root.log")
+        try:
+            run(eng, 0, m1)
+            run(eng, 4, real1)
+            run(eng, 0, next_draft)
+            other = run(eng, 1, system + [9, 13] + [8] * 50 + [9, 14])   # a new chat with the same system prompt
+            expect(other["reused"] == len(system), f"a new chat reused {other['reused']}; expected the root "
+                                                   f"{len(system)}: the first message's draft left no root")
         finally:
             eng.stop()
     print("draft_checkpoint_test: PASS")
