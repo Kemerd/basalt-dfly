@@ -164,8 +164,8 @@ class Place(unittest.TestCase):
 class Mock(unittest.TestCase):
     def test_the_mock_reports_routes_and_places(self):
         with tempfile.TemporaryDirectory() as d:
-            m = MockEngine(ByteTokenizer(), "hello")
-            m.index_dir = Path(d)
+            self.assertFalse(hasattr(MockEngine(ByteTokenizer(), "hello"), "info"))    # no index: no facts
+            m = MockEngine(ByteTokenizer(), "hello", index_dir=Path(d))
             self.assertEqual(m.info.get("expert_index"), 1)
             toks = list(m.generate([1, 2, 3], 4, {"route": "m1"}, threading.Event()))
             r = read_route(Path(d) / "m1.route")

@@ -22,7 +22,7 @@ class MockEngine:
     """Replays scripted completions as token ids plus the end-of-turn token; a list gives one script per request, the last repeating."""
 
     def __init__(self, tokenizer, script: str | list[str], max_context: int = 32768, delay_s: float = 0.0,
-                 batch: int = 0, route=None):
+                 batch: int = 0, route=None, index_dir=None):
         self.tok, self.max_context, self.delay = tokenizer, max_context, delay_s
         # batch >= 2: that many requests generate at once, the rest wait their turn (first come, first served)
         self.batch = batch if batch >= 2 else 0
@@ -40,9 +40,11 @@ class MockEngine:
         self.reading = threading.Event()                # set while a draft reads
         self.draft_stops = 0                            # stop_draft() calls that found a draft reading
         self._draft_stop = threading.Event()
-        # the expert index (ProcessEngine's --expert-index): route= writes a route file there, place() takes `place_s`
-        self.info = {"expert_index": 1}
-        self.index_dir = None
+        # the expert index (ProcessEngine's --expert-index): route= writes a route file in `index_dir`, place() takes
+        # `place_s`; without it the mock reports no facts (no `info`)
+        self.index_dir = index_dir
+        if index_dir is not None:
+            self.info = {"expert_index": 1}
         self.places: list[dict] = []                    # each place() call's want, in order
         self.place_s = 0.0
 
