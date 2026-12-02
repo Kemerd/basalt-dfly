@@ -138,7 +138,11 @@ class ProjectIndex:
             entry = self.files.get(rel)
             if entry is None:
                 if len(self.files) >= MAX_FILES:
-                    return
+                    # an indexed file takes the place of the least learned one the indexer never read
+                    spare = [(e.get("learned") or 0, r) for r, e in self.files.items() if e.get("read") is None]
+                    if not spare:
+                        return
+                    del self.files[min(spare)[1]]
                 entry = self.files[rel] = {"learned": 0, "read": None, "work": None}
             entry.update({k: facts.get(k) for k in ("sha256", "size", "mtime", "tokens")})
             # new content: what was learned about the old one no longer describes it
@@ -183,6 +187,22 @@ class ProjectIndex:
             vec = entry and (entry.get("work") or entry.get("read"))
             return dense_of(vec, self.n) if vec else None
 
+    def named_vector(self, rel: str) -> np.ndarray | None:
+        """A file a request names, as it is on disk now: None when it is gone; what work on it routed to once learned
+        (that outlives edits); else what reading it routed to, while its size and modification time are the read's."""
+        with self.lock:
+            entry = self.files.get(rel)
+            if entry is None:
+                return None
+            try:
+                st = os.stat(os.path.join(self.root, rel))
+            except OSError:
+                return None
+            vec = entry.get("work")
+            if vec is None and entry.get("size") == st.st_size and entry.get("mtime") == st.st_mtime:
+                vec = entry.get("read")
+            return dense_of(vec, self.n) if vec is not None else None
+
     def folder_vector(self, folder: str) -> np.ndarray | None:
         """The mean of the vectors of the files under `folder` ("" is every file); None when it holds none."""
         with self.lock:
@@ -219,7 +239,7 @@ class ProjectIndex:
                 return root, []
             total, used, weight = np.zeros(self.n, np.float32), [], 1.0
             for kind, rel in paths:
-                vec = self.file_vector(rel) if kind == "file" else None
+                vec = self.named_vector(rel) if kind == "file" else None
                 folder = rel if kind == "dir" else rel.rpartition("/")[0]
                 while vec is None and folder:
                     vec = self.folder_vector(folder)

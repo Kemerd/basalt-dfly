@@ -327,12 +327,20 @@ class Store(unittest.TestCase):
         self.assertEqual(len(q.files), 60)
         self.assertEqual(sorted(x.name for x in (self.dir / "p").iterdir()), ["index.bin", "index.bin.bak", "meta.json"])
 
+    def facts(self, root: Path, rel: str, text: str = "x\n") -> dict:
+        """A file written under `root` and the facts the indexer records for it."""
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+        st = os.stat(root / rel)
+        return {"sha256": rel, "size": st.st_size, "mtime": st.st_mtime}
+
     def test_aggregates_and_the_lookup_chain(self):
-        p = ProjectIndex(self.dir / "p", "/r")
+        root = self.dir / "r"
+        p = ProjectIndex(self.dir / "p", str(root))
         p.fit(2, 8)
         a, b, x = shares(2, 8, {1: 1.0, 9: 1.0}), shares(2, 8, {2: 1.0, 10: 1.0}), shares(2, 8, {5: 1.0, 13: 1.0})
         for rel, v in (("src/a.cpp", a), ("src/b.cpp", b), ("docs/x.md", x)):
-            p.set_read(rel, {"sha256": rel}, v)
+            p.set_read(rel, self.facts(root, rel), v)
         np.testing.assert_allclose(p.folder_vector("src"), (a + b) / 2)
         root = (a + b + x) / 3
         np.testing.assert_allclose(p.root_vector(), root, rtol=1e-6)
@@ -349,6 +357,38 @@ class Store(unittest.TestCase):
         np.testing.assert_allclose(p.root_vector(), b, rtol=1e-3)
         p.learn([], a)
         np.testing.assert_allclose(p.root_vector(), 0.8 * b + 0.2 * a, rtol=1e-3)
+
+    def test_a_named_file_counts_as_it_is_on_disk(self):
+        root = self.dir / "r"
+        p = ProjectIndex(self.dir / "p", str(root))
+        p.fit(2, 8)
+        a, b = shares(2, 8, {1: 1.0, 9: 1.0}), shares(2, 8, {2: 1.0, 10: 1.0})
+        p.set_read("src/a.cpp", self.facts(root, "src/a.cpp"), a)
+        p.set_read("src/b.cpp", self.facts(root, "src/b.cpp"), b)
+        np.testing.assert_allclose(p.named_vector("src/a.cpp"), a, rtol=1e-3)
+        (root / "src" / "a.cpp").write_text("edited since the read\n")
+        self.assertIsNone(p.named_vector("src/a.cpp"))                     # its read no longer describes it
+        want, used = p.want([("file", "src/a.cpp")], files=True)            # so its folder stands in
+        np.testing.assert_allclose(want, (a + b) / 2 + 0.25 * p.root_vector(), rtol=1e-3)
+        p.learn(["src/a.cpp"], b)
+        np.testing.assert_allclose(p.named_vector("src/a.cpp"), b, rtol=1e-3)   # what work on it routed to stays
+        (root / "src" / "a.cpp").unlink()
+        self.assertIsNone(p.named_vector("src/a.cpp"))                     # gone: nothing of it counts
+
+    def test_indexed_files_take_the_place_of_learned_only_ones(self):
+        p = ProjectIndex(self.dir / "p", "/r")
+        p.fit(2, 8)
+        with mock.patch("serve.index.store.MAX_FILES", 3):
+            p.learn(["x", "y"], shares(2, 8, {1: 1.0}))
+            p.learn(["y"], shares(2, 8, {1: 1.0}))
+            p.set_read("a", {"sha256": "a"}, shares(2, 8, {2: 1.0}))
+            p.set_read("b", {"sha256": "b"}, shares(2, 8, {2: 1.0}))   # takes x's place: the least learned
+            self.assertEqual(sorted(p.files), ["a", "b", "y"])
+            p.set_read("c", {"sha256": "c"}, shares(2, 8, {2: 1.0}))
+            self.assertEqual(sorted(p.files), ["a", "b", "c"])
+            p.set_read("d", {"sha256": "d"}, shares(2, 8, {2: 1.0}))   # every place an indexed file's: refused
+            p.learn(["z"], shares(2, 8, {1: 1.0}))
+            self.assertEqual(sorted(p.files), ["a", "b", "c"])
 
     def test_the_top_of_each_layer_is_kept(self):
         dense = shares(2, 200, {i: float(i + 1) for i in range(400)})
