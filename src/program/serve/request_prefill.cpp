@@ -12,6 +12,11 @@ Flow Request::read_prompt() {
         std::printf("ERR an adaptive refill failed\n");
         return Flow::error;
     }
+    fork_ck.reset();
+    if (req_fork && !fork_begin()) {
+        std::printf("ERR saving the state a fork returns to failed: %s\n", runtime_.err.c_str());
+        return Flow::error;
+    }
 
     req_sp.greedy = req_temperature <= 0.0f;
     req_sp.temperature = req_temperature;

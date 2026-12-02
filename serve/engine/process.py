@@ -148,6 +148,7 @@ PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL 
 ROUTE_MAGIC, ROUTE_VERSION, ROUTE_PARTS = b"BRTE", 1, 2
 ROUTE_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 ROUTE_KEY, KEEP_KEY = "route", "keep"   # sampling: the request's route file name; False sends keep=0
+FORK_KEY = "fork"                       # sampling: True sends fork=1 (the conversation is left as the request found it)
 
 
 def read_route(path) -> dict | None:
@@ -1143,6 +1144,8 @@ class ProcessEngine:
         route = sampling.get(ROUTE_KEY)
         ik = f" route={route}" if isinstance(route, str) and ROUTE_NAME.fullmatch(route) else ""
         ik += " keep=0" if sampling.get(KEEP_KEY) is False else ""
+        # a side request that continues a draft: the engine mounts the state it started from when it ends
+        ik += " fork=1" if sampling.get(FORK_KEY) is True else ""
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
             + gram + gp + rk + logprobs_key(sampling.get(LOGPROBS_KEY)) + ik
 

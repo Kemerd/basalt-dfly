@@ -211,11 +211,12 @@ bool QfnRuntime::gpu_sync_ok() {
 
 // a checkpoint of the state after `cur[0, L)`, taken for `source`; false only when the copy itself failed.  `parts`: the stages'
 // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
-bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer, ConvCheckpoint::Source source) {
+bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer, ConvCheckpoint::Source source,
+                               ConvCheckpoint* into) {
     ckpt_why.clear();
     ckd_finish();
     if (o.prompt_cache <= 0 || L < 1) return true;
-    if (touch_check(L, source)) return true;
+    if (into == nullptr && touch_check(L, source)) return true;
     ConvCheckpoint c;
     c.source = source;
     c.ids.assign(cur.begin(), cur.begin() + L);
@@ -245,7 +246,8 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
             c.stage_parts.push_back(std::move(part));
         }
     }
-    keep_check(std::move(c));
+    if (into != nullptr) *into = std::move(c);
+    else keep_check(std::move(c));
     return true;
 }
 

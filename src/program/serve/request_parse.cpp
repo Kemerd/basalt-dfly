@@ -62,6 +62,7 @@ Flow Request::parse() {
     req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
     req_route.clear();   // route=NAME, keep=0|1: the expert index's keys (index_on)
     req_keep = true;
+    req_fork = false;    // fork=1: the conversation is left as the request found it
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
         for (;;) {
@@ -107,6 +108,7 @@ Flow Request::parse() {
             else if (key == "score_top") req_score_top = std::atoi(tok.c_str() + eq + 1);
             else if (key == "route") req_route = tok.substr(eq + 1);
             else if (key == "keep") req_keep = std::atoi(tok.c_str() + eq + 1) != 0;
+            else if (key == "fork") req_fork = std::atoi(tok.c_str() + eq + 1) != 0;
             // unknown keys are skipped: the ids start at the first token without '='
         }
     }
@@ -156,6 +158,12 @@ Flow Request::parse() {
     if (bad != nullptr) {
         std::printf("ERR sampling %s\n", bad);
         return Flow::next;
+    }
+    // fork=1 is a request to leave the conversation untouched, not a condition of the reply: where it cannot be
+    // done (a model without it, a slot that decodes on in the batch) the request runs as any other
+    if (req_fork && (!fork_on() || runtime_.o.batch > 0)) {
+        basalt::log::info("basalt serve", "fork=1 is not available here: the request moves the conversation on");
+        req_fork = false;
     }
     const char* ibad = nullptr;
     if ((!req_route.empty() || !req_keep) && !index_on()) ibad = "route, keep: start the engine with --expert-index";

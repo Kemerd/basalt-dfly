@@ -14,6 +14,16 @@ bool QfnRequest::prompt_begin() {
     return runtime_.xq_drain() && runtime_.loan_land(runtime_.err);
 }
 
+bool QfnRequest::fork_begin() {
+    if (resume < 1 || runtime_.o.prompt_cache <= 0) return true;   // nothing to go back to
+    for (const ConvCheckpoint& c : runtime_.checks)
+        if ((int64_t) c.ids.size() == resume) return true;         // the chain holds it
+    ConvCheckpoint c;
+    if (!runtime_.checkpoint_at(resume, nullptr, false, ConvCheckpoint::kDraftEnd, &c)) return false;
+    fork_ck = std::move(c);
+    return true;
+}
+
 Flow QfnRequest::set_sampling() {
     if (!runtime_.ver.set_logit_bias(req_bias, runtime_.err)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
@@ -157,7 +167,7 @@ Flow QfnRequest::read_to(int64_t to) {
     at = to;
     resumed_chunk = 0;   // the later parts are planned as the read they continue planned them
     runtime_.ov_post = nullptr;
-    if (req_keep && part_checkpoint(to) &&
+    if (req_keep && !req_fork && part_checkpoint(to) &&
         !runtime_.checkpoint_at(to, nullptr, !in_slot && !runtime_.batch_on(), part_source(to))) {
         std::printf("ERR saving a conversation checkpoint failed%s\n", runtime_.ckpt_why.c_str());
         return Flow::error;

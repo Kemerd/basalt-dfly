@@ -45,6 +45,34 @@ bool Request::leave_in_slot() {
     return ok;
 }
 
+void Request::fork_end() {
+    // the state to go back to: the chain's checkpoint at `resume`, else the one this request saved
+    const ConvCheckpoint* back = fork_ck ? &*fork_ck : nullptr;
+    for (const ConvCheckpoint& c : runtime_.checks)
+        if ((int64_t) c.ids.size() == resume) back = &c;
+    const bool mounted = back != nullptr && resume > 0 && checkpoint_mount(*back);
+    if (mounted) {
+        runtime_.live = back->ids;
+        runtime_.live_imgs = back->imgs;
+        runtime_.live_ok = runtime_.o.prompt_cache > 0;
+    } else {
+        if (back != nullptr && resume > 0) {
+            basalt::log::warn("basalt serve", "fork: mounting the state at %lld tokens failed (%s); the slot's prefix is dropped",
+                              (long long) resume, runtime_.err.c_str());
+            runtime_.err.clear();
+            runtime_.checks.clear();   // the session is past every checkpoint and none could be mounted
+        }
+        runtime_.live.clear();
+        runtime_.live_imgs.clear();
+        runtime_.live_ok = false;
+    }
+    // what the request added past its start leaves with it
+    runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(),
+                                         [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() > resume; }),
+                          runtime_.checks.end());
+    fork_ck.reset();
+}
+
 Flow Request::complete() {
     decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     if (const Flow flow = complete_begin(); flow != Flow::proceed) return flow;
@@ -86,6 +114,7 @@ Flow Request::complete() {
                                              [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() > resume; }),
                               runtime_.checks.end());
     }
+    if (req_fork) fork_end();
     const DoneCounts dc = done_counts();
     index_end();
     // the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a cancel

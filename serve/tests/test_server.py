@@ -1124,6 +1124,15 @@ class SamplingKeys(unittest.TestCase):
         self.assertFalse([k for k in self.keys(temperature=0) if k.startswith("temperature")])   # 0 is greedy
         self.assertEqual(self.keys(), [])
 
+    def test_fork(self):
+        self.assertIn("fork=1", self.keys(temperature=1.0, fork=True))
+        self.assertNotIn("fork=1", self.keys(temperature=1.0, fork=False))
+        self.assertNotIn("fork=1", self.keys(temperature=1.0))
+        from serve.config import checked_sampling
+        checked_sampling({"fork": True})
+        with self.assertRaises(ValueError):
+            checked_sampling({"fork": 1})
+
     def test_relaxed_drafting(self):
         self.assertIn("relax=0.3", self.keys(temperature=1.0, relaxed_drafting=0.3))
         self.assertIn("relax=0", self.keys(temperature=1.0, relaxed_drafting=False))

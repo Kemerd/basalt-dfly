@@ -200,6 +200,8 @@ private:
     float default_relax() const override;
     Flow prepare_image() override;
     bool prompt_begin() override;
+    bool fork_on() const override { return true; }
+    bool fork_begin() override;
     Flow set_sampling() override;
     void limit_parts() override;
     Flow read_to(int64_t to) override;

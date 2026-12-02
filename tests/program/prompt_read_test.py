@@ -24,9 +24,10 @@ HISTORY = 2000          # the conversation before the message: read batched
 MESSAGE = 60            # the message after its turn marker and role: short, so a model may read it as decode windows
 
 
-def run(eng: Engine, max_new: int, ids: list[int], stop_after_s: float | None = None) -> dict:
-    """One GEN to its DONE: its tokens, REUSED, and the DONE fields (a STOP `stop_after_s` after RESUME)."""
-    eng.send(f"GEN {max_new} temperature=0 {','.join(map(str, ids))}")
+def run(eng: Engine, max_new: int, ids: list[int], stop_after_s: float | None = None, keys: str = "") -> dict:
+    """One GEN to its DONE: its tokens, REUSED, and the DONE fields (a STOP `stop_after_s` after RESUME). `keys`:
+    more request keys, as `fork=1`."""
+    eng.send(f"GEN {max_new} temperature=0 {keys + ' ' if keys else ''}{','.join(map(str, ids))}")
     out = {"tokens": [], "reused": None}
     while True:
         f = eng.read().split()

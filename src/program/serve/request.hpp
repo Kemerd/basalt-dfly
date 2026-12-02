@@ -56,6 +56,13 @@ protected:
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
     std::string req_route{};   ///< route=NAME (an expert index): the request's routing is written to NAME.route there
     bool req_keep{true};       ///< keep=0 (an expert index): the request leaves no conversation and teaches the tier nothing
+    /// fork=1: the request reads on from the conversation and leaves it as it found it. The running state where it
+    /// starts is mounted again when it ends, and it takes no checkpoint of its own. A side request that continues a
+    /// message still being written (a draft's read) sends it, so the next draft and the message itself continue the
+    /// read instead of reading the message again. Dropped where fork_on() is false or the engine batches.
+    bool req_fork{false};
+    /// The running state at `resume` of a fork=1 request, when the chain holds no checkpoint there.
+    std::optional<ConvCheckpoint> fork_ck{};
     std::vector<float> req_bias{};
     std::string emb_path{};
     std::vector<int64_t> ids{};
@@ -192,6 +199,12 @@ protected:
     void report_expert_counts(const DoneCounts& dc) const;
     // ---- reading the prompt, per part.  read_to: Flow::quit when a stop ended the read.
     virtual bool prompt_begin() { return true; }
+    /// Whether fork=1 is taken: the model can save the running state where a request starts.
+    virtual bool fork_on() const { return false; }
+    /// fork=1, before the prompt is read: saves the running state at `resume` unless the chain holds it (fork_ck).
+    virtual bool fork_begin() { return true; }
+    /// fork=1, at the request's end: the conversation is the first `resume` tokens again.
+    void fork_end();
     virtual Flow set_sampling() = 0;
     virtual void limit_parts() {}
     virtual void prompt_parts_begin() {}

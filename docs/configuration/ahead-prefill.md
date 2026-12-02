@@ -45,6 +45,11 @@ left to read.
   that takes the conversation elsewhere costs the next draft nothing. Draft checkpoints are the first to go when the
   cache is full, they never push out the end of a real turn, and a newer draft's replace the older ones. A draft of a
   chat's first message checkpoints the end of the system prompt as any new chat does, kept for the next one.
+- **A side request on a draft.** A chat request with `"fork": true` reads on from its conversation and leaves it as
+  it found it: it takes no checkpoint, and when it ends or is stopped the engine mounts the state it started from. A
+  client that asks the model about a draft (which files will this message need?) sends it, so the next draft and the
+  message itself continue the draft's read, also when the cache had no place for the draft's checkpoints. Flash-Next,
+  without `--parallel`; elsewhere the field is ignored and the request moves the conversation on.
 
 ```sh
 curl -s localhost:8080/v1/ahead/prefill -H 'Content-Type: application/json' -H 'x-session-id: chat-42' \

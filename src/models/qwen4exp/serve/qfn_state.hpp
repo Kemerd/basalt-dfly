@@ -485,8 +485,9 @@ private:
     bool fixed_experts(basalt::core::VerifyHits& h, int dev);
     bool park_current(size_t held, int64_t kept) override;
     bool gpu_sync_ok();
+    /// `into`: the checkpoint is handed to the caller instead of joining the chain (a fork's return point).
     bool checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool defer = false,
-                       ConvCheckpoint::Source source = ConvCheckpoint::kPeriodic);
+                       ConvCheckpoint::Source source = ConvCheckpoint::kPeriodic, ConvCheckpoint* into = nullptr);
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
