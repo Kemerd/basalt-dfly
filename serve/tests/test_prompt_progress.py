@@ -175,7 +175,6 @@ class EngineLines(unittest.TestCase):
 
     def engine(self, lines):
         eng = object.__new__(ProcessEngine)
-        eng._ctl_lock = threading.Lock()
         eng.lines = queue.Queue()
         for line in lines:
             eng.lines.put(line)

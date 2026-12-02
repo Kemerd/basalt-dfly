@@ -208,7 +208,6 @@ class QuietWaitPolicy(unittest.TestCase):
         for control in (False, True):
             with self.subTest(control=control):
                 engine = object.__new__(ProcessEngine)
-                engine._ctl_lock = threading.Lock()
                 engine.proc = mock.Mock()
                 engine.proc.poll.return_value = None
                 engine.proc.stdin = io.StringIO()

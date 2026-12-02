@@ -315,6 +315,14 @@ class ProcessEngine:
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
+    # The request an engine is working on, for stop_request: its cancel event, whether the engine began it (a STOP
+    # before that is dropped), whether its STOP was written, and whether STOP goes straight onto the pipe (the solo
+    # loop) or through _send. The lock is held for a STOP's write and no longer.
+    _ctl_lock = threading.Lock()
+    _ctl_cancel = None
+    _ctl_started = False
+    _ctl_stopped = False
+    _ctl_raw = False
 
     # `last`: figures of the last DONE line; per thread with batch slots, since requests run concurrently.
     @property
@@ -569,10 +577,7 @@ class ProcessEngine:
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
-        self._ctl_lock = threading.Lock()               # over the three fields below
-        self._ctl_cancel = None                         # the cancel event of the request whose control lines are read
-        self._ctl_started = False                       # the engine began that request (a STOP before is dropped)
-        self._ctl_stopped = False                       # its STOP was written
+        self._ctl_lock = threading.Lock()               # this engine's own (the class's is for an engine built bare)
         self.wlock = threading.Lock()                   # serializes stdin writes
         self.console = ConsoleLines()                   # this process's XSLOT and XMAP figures
         self.pump = threading.Thread(target=self._pump, daemon=True)
@@ -1171,35 +1176,61 @@ class ProcessEngine:
         as well whenever the consumer comes back). `idle()` runs whenever no line came for 0.5 s: a prompt read
         beside the slots' windows sends no progress line. While it runs, `cancel` names the request stop_request
         may stop."""
-        with self._ctl_lock:
-            self._ctl_cancel, self._ctl_started, self._ctl_stopped = cancel, False, False
+        self._ctl_begin(cancel)
         try:
             yield from self._control_lines(cancel, on_token, stop_when, idle, stop_soon, prompt_len)
         finally:
-            # under the lock: a stop_request writing this request's STOP ends first, so that STOP is in the pipe
-            # before the next request's line and the engine drops it as stale
+            self._ctl_end()
+
+    def _ctl_begin(self, cancel, raw: bool = False) -> None:
+        """A request's lines are read from here: `cancel` names it for stop_request."""
+        with self._ctl_lock:
+            self._ctl_cancel, self._ctl_started, self._ctl_stopped, self._ctl_raw = cancel, False, False, raw
+
+    def _ctl_end(self) -> None:
+        # under the lock: a stop_request writing this request's STOP ends first, so that STOP is in the pipe before
+        # the next request's line and the engine drops it as stale
+        with self._ctl_lock:
+            self._ctl_cancel = None
+
+    def _ctl_line(self, line: str) -> None:
+        """A line of the running request: from its first, a STOP reaches the request and stop_request may write it."""
+        if not self._ctl_started and line.startswith(("RESUME ", "PP ", "PL ", "T ")):
             with self._ctl_lock:
-                self._ctl_cancel = None
+                self._ctl_started = True
+
+    def _stop_write(self) -> None:
+        """STOP for the running request; the caller holds _ctl_lock and has marked it written."""
+        if not self._ctl_raw:
+            self._send("STOP")
+            return
+        try:
+            self.proc.stdin.write("STOP\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):    # the pipe is gone: the loop reading the lines reports it
+            pass
 
     def _stop_once(self) -> None:
-        """The control loop's STOP for its request, unless stop_request wrote it."""
+        """The reading loop's STOP for its request, unless stop_request wrote it."""
         with self._ctl_lock:
             if self._ctl_stopped:
                 return
             self._ctl_stopped = True
-        self._send("STOP")
+            self._stop_write()
 
     def stop_request(self, cancel) -> None:
-        """The client of the request whose cancel event is `cancel` left: its STOP goes out now, not at the control
+        """The client of the request whose cancel event is `cancel` left: its STOP goes out now, not at the reading
         loop's next look at the event. Nothing when another request runs, or before the engine began this one (a STOP
-        then is dropped as stale; the loop sends it at RESUME)."""
+        then is dropped as stale; the loop sends it once the request has begun)."""
+        if not getattr(self, "can_stop", True):
+            return
         with self._ctl_lock:
             if self._ctl_cancel is not cancel or not self._ctl_started or self._ctl_stopped:
                 return
             self._ctl_stopped = True
             try:
-                self._send("STOP")
-            except Exception:                            # the engine ended: the control loop reports that
+                self._stop_write()
+            except Exception:                            # the engine ended: the reading loop reports that
                 pass
 
     def _control_lines(self, cancel, on_token, stop_when, idle, stop_soon, prompt_len):
@@ -1236,9 +1267,7 @@ class ProcessEngine:
             if line.startswith("P "):
                 lp = logprob_line(line.split()[1:])
                 continue
-            if not self._ctl_started and line.startswith(("RESUME ", "PP ", "PL ", "T ")):
-                with self._ctl_lock:
-                    self._ctl_started = True             # from here stop_request's STOP reaches this request
+            self._ctl_line(line)
             if line.startswith("T "):
                 allow = silence
                 on_token(logprob_token(int(line[2:]), lp))
@@ -2277,16 +2306,13 @@ class ProcessEngine:
         beat = heard
         soft_sent = False
         lp = None                                         # the P line of the next T line (logprobs)
+        self._ctl_begin(cancel, raw=True)
         try:
             while True:
                 if not soft_sent and stop_soon is not None and stop_soon.is_set():
                     if not self.can_stop:
                         return                            # an engine that cannot stop early: STOP and drain below
-                    try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
-                    except OSError:
-                        pass
+                    self._stop_once()
                     soft_sent = True
                 wait = 10.0
                 if allow > 0:
@@ -2311,6 +2337,7 @@ class ProcessEngine:
                     raise self._died()
                 heard = time.monotonic()                  # any line counts as output
                 beat = heard
+                self._ctl_line(line)
                 if line.startswith("P "):
                     lp = logprob_line(line.split()[1:])
                     continue
@@ -2349,6 +2376,8 @@ class ProcessEngine:
                         read_to = int(line.split()[1])
                     except (IndexError, ValueError):
                         pass
+                    if cancel.is_set():                   # the client left before the engine began: STOP reaches it now
+                        return
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
@@ -2358,13 +2387,10 @@ class ProcessEngine:
                     err = line[4:].strip()
                     raise request_err(err, text.explain(err) if text is not None else None)
         finally:
+            self._ctl_end()                               # from here the STOP is this loop's to write
             if not done:                                  # consumer left early: STOP and drain to DONE
                 if self.can_stop:
-                    try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
-                    except OSError:
-                        pass
+                    self._stop_once()                     # unless stop_request wrote it when the client left
                 # never wait untimed: this holds the request FIFO. With STOP the whole drain gets the current
                 # allowance; without it the engine runs to max_new, so each line only has to come in time.
                 heard = time.monotonic()

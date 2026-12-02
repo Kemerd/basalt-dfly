@@ -16,7 +16,6 @@ from serve.engine.process import ProcessEngine, time  # noqa: E402
 class ControlCancelTest(unittest.TestCase):
     def _engine(self, lines):
         eng = object.__new__(ProcessEngine)
-        eng._ctl_lock = threading.Lock()
         eng.lines = queue.Queue()
         for l in lines:
             eng.lines.put(l)
@@ -84,6 +83,38 @@ class ControlCancelTest(unittest.TestCase):
         reader.join(5)
         self.assertFalse(reader.is_alive())
         self.assertEqual(eng.sent, ["STOP"])
+
+    def test_a_client_that_left_stops_a_solo_request_at_once(self):
+        # the loop of an engine without batch slots: the STOP is on the pipe when stop_request returns, once
+        eng = ProcessEngine.__new__(ProcessEngine)
+        eng.proc = mock.Mock()
+        eng.proc.stdin = io.StringIO()
+        eng.proc.poll.return_value = None
+        eng.lines, eng.can_stop, eng.max_context = queue.Queue(), True, 4096
+        eng.silence_s, eng.log_path = 0, None
+        cancel = threading.Event()
+        got = []
+        reader = threading.Thread(target=lambda: got.extend(eng.generate([1, 2, 3], 8, {}, cancel)), daemon=True)
+        reader.start()
+        time.sleep(0.05)
+        cancel.set()
+        eng.stop_request(cancel)                    # before RESUME: the engine would drop it, so nothing is written
+        self.assertNotIn("STOP", eng.proc.stdin.getvalue())
+        cancel.clear()
+        eng.lines.put("RESUME 0")
+        deadline = time.monotonic() + 5.0
+        while not eng._ctl_started and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertTrue(eng._ctl_started)
+        cancel.set()
+        eng.stop_request(cancel)
+        self.assertEqual(eng.proc.stdin.getvalue().count("STOP"), 1)     # now, not at the loop's next 0.5 s look
+        eng.lines.put("DONE 0 3 1.0 0.0 cancel")
+        reader.join(5)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(eng.proc.stdin.getvalue().count("STOP"), 1)     # the loop's own STOP is not a second one
+        eng.stop_request(cancel)                    # the request is over
+        self.assertEqual(eng.proc.stdin.getvalue().count("STOP"), 1)
 
     def test_no_stop_without_cancel(self):
         eng = self._engine(["PP 256 4096 1 100.0", "DONE 0"])
