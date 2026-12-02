@@ -1285,6 +1285,12 @@ class Service:
         return (not self.external_sleep and not self.stopping.is_set() and self.loaded()
                 and not getattr(self.engine, "asleep", False) and not getattr(self.engine, "unloaded", False))
 
+    def client_left(self, cancel) -> None:
+        """The client of the request whose cancel event is `cancel` hung up: an engine that can stops it now."""
+        stop = getattr(self.engine, "stop_request", None)
+        if stop is not None:
+            stop(cancel)
+
     def preempt_drafts(self, session=None, text: str | None = None) -> None:
         """A real request is here: every draft gives way, the one reading stops now. On a solo engine a request whose
         rendered prompt `text` (chat, messages, responses) extends the draft its own session is reading lets that read

@@ -16,6 +16,7 @@ from serve.engine.process import ProcessEngine, time  # noqa: E402
 class ControlCancelTest(unittest.TestCase):
     def _engine(self, lines):
         eng = object.__new__(ProcessEngine)
+        eng._ctl_lock = threading.Lock()
         eng.lines = queue.Queue()
         for l in lines:
             eng.lines.put(l)
@@ -40,6 +41,49 @@ class ControlCancelTest(unittest.TestCase):
         self.assertEqual(eng.sent, ["STOP"])
         self.assertIsNone(next(gen))
         self.assertEqual(eng.sent, ["STOP"])       # once
+
+    def test_a_client_that_left_stops_the_read_at_once(self):
+        # no line comes while a chunk is read: stop_request writes the STOP itself, and the loop never repeats it
+        cancel = threading.Event()
+        eng = self._engine(["RESUME 100"])
+        gen = eng._control(cancel, lambda t: None)
+        seen = []
+        reader = threading.Thread(target=lambda: seen.extend(gen), daemon=True)
+        reader.start()
+        deadline = time.monotonic() + 5.0
+        while not eng._ctl_started and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertTrue(eng._ctl_started)
+        eng.stop_request(threading.Event())         # another request's event: not this one's STOP
+        self.assertEqual(eng.sent, [])
+        cancel.set()
+        eng.stop_request(cancel)
+        self.assertEqual(eng.sent, ["STOP"])        # now, not at the loop's next 0.5 s look
+        eng.stop_request(cancel)
+        eng.lines.put("PP 256 4096 1 100.0")        # the loop sees the event too, and the STOP is out already
+        eng.lines.put("DONE 0")
+        reader.join(5)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(eng.sent, ["STOP"])
+        eng.stop_request(cancel)                    # the request is over: nothing for the next one to catch
+        self.assertEqual(eng.sent, ["STOP"])
+
+    def test_a_client_that_left_before_the_request_began_is_stopped_at_resume(self):
+        # the engine drops a STOP that reaches it before it began the request, so none is written until RESUME
+        cancel = threading.Event()
+        eng = self._engine([])
+        gen = eng._control(cancel, lambda t: None)
+        reader = threading.Thread(target=lambda: list(gen), daemon=True)
+        reader.start()
+        time.sleep(0.05)
+        cancel.set()
+        eng.stop_request(cancel)
+        self.assertEqual(eng.sent, [])
+        eng.lines.put("RESUME 100")
+        eng.lines.put("DONE 0")
+        reader.join(5)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(eng.sent, ["STOP"])
 
     def test_no_stop_without_cancel(self):
         eng = self._engine(["PP 256 4096 1 100.0", "DONE 0"])

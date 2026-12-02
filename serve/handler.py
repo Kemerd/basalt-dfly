@@ -328,15 +328,16 @@ def make_handler(target: Service | Router):
                         raise ClientGone from None
 
         def _watch_client(self, cancel: threading.Event) -> None:
-            """Cancel the request when its client hangs up, polling every 0.5 s: a readable socket with nothing to
-            read is EOF (the request is fully read, so data is not a hang-up)."""
+            """Cancel the request when its client hangs up: a readable socket with nothing to read is EOF (the request
+            is fully read, so data is not a hang-up). The wait ends the moment the socket turns readable, and the
+            request's service is told, so an engine reading a prompt stops then and not at a later poll."""
             done = self.watch_done = threading.Event()
             sock = self.connection
 
             def watch():
-                while not done.wait(0.5) and not cancel.is_set():
+                while not done.is_set() and not cancel.is_set():
                     try:
-                        readable, _, _ = select.select([sock], [], [], 0)
+                        readable, _, _ = select.select([sock], [], [], 0.5)
                         gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
                     except (ConnectionError, TimeoutError):
                         gone = True
@@ -344,7 +345,12 @@ def make_handler(target: Service | Router):
                         return
                     if gone:
                         cancel.set()
+                        left = getattr(getattr(self, "svc", None), "client_left", None)
+                        if left is not None:
+                            left(cancel)
                         return
+                    if readable:
+                        done.wait(0.5)                       # bytes that are not a hang-up stay readable: no spin
 
             threading.Thread(target=watch, daemon=True, name="client-watch").start()
 
