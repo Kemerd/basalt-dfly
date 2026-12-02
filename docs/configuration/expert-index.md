@@ -141,8 +141,9 @@ best first, by their share of their layer's weight, at most `max`. Each takes th
 routed less than twice lately, the least routed first, then the least wanted, then the profile's worst rank. A placement moves
 `step` experts at a time (default `adapt-swaps`) with the adaptive rounds' copies, and each step finishes before the next line or
 `STOP` is checked, so the tier is always whole. `moved` is what was swapped, `noplace` what waited for a free place in the RAM copy,
-`bytes` the bytes copied both ways. The placed experts count as routed twice, so the next request's rounds do not evict them before
-its prompt routes them. Until a request starts, a later `PLACE` plans with the counts as they were before, so a newer want takes an
+`bytes` the bytes copied both ways. The placed experts count as routed twice until the next `keep=1` request: a `keep=0`
+read's rounds leave them in place. That request's seed (and a draft read's) decays them like every other count, so from its
+first round the experts its own prompt routes compete with them. Until a request starts, a later `PLACE` plans with the counts as they were before, so a newer want takes an
 older one's slots, and an expert it sends back to RAM keeps only its own count. `ERR` instead of `PLACE`: a bad name or setting, a missing or malformed want file, a failed copy, or batch
 slots decoding.
 

@@ -119,7 +119,9 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
             e = "PLACE: a step's copies failed";
             return;
         }
-        // a placed expert counts as routed lately: the next rounds do not take its slot before its request routes
+        // a placed expert counts as routed lately until the next keep=1 request: a keep=0 read's rounds leave it in
+        // its slot (a later placement plans with its count from before); that request's seed decays it like every
+        // other count, so its own routing competes with it from its first round
         for (const auto& [l, x] : moved) {
             const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) x;
             if (host_res[i] < 0) continue;
