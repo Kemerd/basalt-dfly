@@ -84,6 +84,17 @@ class Format(unittest.TestCase):
             with self.assertRaises(ValueError):
                 write_want(p, 3, 8, {24: 1.0})
 
+    def test_a_file_past_the_layouts_largest_is_refused(self):
+        full = {i: 1.0 for i in range(24)}
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.route"
+            write_route(p, 3, 8, [{"rows": 1, "count": full}, {"rows": 1, "count": full}])
+            self.assertEqual(p.stat().st_size, 24 + 2 * (12 + 8 * 24))           # the largest one: read
+            self.assertIsNotNone(read_route(p))
+            with open(p, "ab") as f:
+                f.write(b"\0" * (1 << 20))
+            self.assertIsNone(read_route(p))
+
 
 FAKE = r'''
 import os, queue, shutil, sys, threading, time

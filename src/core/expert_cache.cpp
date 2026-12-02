@@ -199,10 +199,18 @@ bool read_route_vector(const std::string& path, int64_t n_layers, int64_t n_expe
         err = "read_route_vector: cannot open " + path;
         return false;
     }
+    // the largest file this layout allows: every pair nonzero in every part; the read stops one byte past it
+    const size_t n_max = (size_t) (n_layers > 0 && n_expert > 0 ? n_layers * n_expert : 0);
+    const size_t most = 24 + kRouteParts * (12 + 8 * n_max);
     std::vector<uint8_t> raw;
     uint8_t buf[1 << 16];
-    for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) raw.insert(raw.end(), buf, buf + got);
+    for (size_t got; raw.size() <= most && (got = std::fread(buf, 1, sizeof buf, f)) > 0;)
+        raw.insert(raw.end(), buf, buf + got);
     std::fclose(f);
+    if (raw.size() > most) {
+        err = "read_route_vector: " + path + " is larger than a route file of this layout can be";
+        return false;
+    }
     size_t at = 0;
     auto take = [&](void* p, size_t b) {
         if (raw.size() - at < b) return false;

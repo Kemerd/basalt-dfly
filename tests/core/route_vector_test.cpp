@@ -122,6 +122,17 @@ int main() {
     spill(path, b);
     check(!basalt::core::read_route_vector(path, L, E, r, err), "three parts are refused");
     check(!basalt::core::read_route_vector((dir / "none.route").string(), L, E, r, err), "a missing file is refused");
+    // the format's largest file (two parts, every pair nonzero) is read; one byte more is refused unread
+    RouteVector full;
+    full.parts.resize(2, {1, std::vector<float>(24, 1.0f)});
+    check(basalt::core::write_route_vector(path, L, E, full, err) && slurp(path).size() == 24 + 2 * (12 + 8 * 24) &&
+          basalt::core::read_route_vector(path, L, E, r, err), "the largest route file of the layout is read");
+    b = slurp(path);
+    b.resize(b.size() + 1 + (1 << 20), 0);
+    spill(path, b);
+    err.clear();
+    check(!basalt::core::read_route_vector(path, L, E, r, err) && err.find("larger") != std::string::npos,
+          "a file past the layout's largest is refused by its size");
 
     // ---- place_swaps.  Layer l's residents: experts 0..3 (slots), the rest in RAM.
     const size_t n = (size_t) (L * E);

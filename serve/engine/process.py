@@ -154,13 +154,19 @@ def read_route(path) -> dict | None:
     """A route or want file as {flags, layers, experts, parts: [{rows, count: {pair index: count}}]}; None when it is
     missing or fails the engine's own checks."""
     try:
-        raw = Path(path).read_bytes()
+        with open(path, "rb") as f:
+            raw = f.read(24)
+            if len(raw) < 24 or raw[:4] != ROUTE_MAGIC:
+                return None
+            version, layers, experts, flags, n_parts = struct.unpack_from("<5I", raw, 4)
+            if version != ROUTE_VERSION or not layers or not experts or not 1 <= n_parts <= ROUTE_PARTS:
+                return None
+            # the largest file the layout allows (every pair nonzero in every part); one byte past it is refused
+            most = 24 + ROUTE_PARTS * (12 + 8 * layers * experts)
+            raw += f.read(most - 24 + 1)
     except OSError:
         return None
-    if len(raw) < 24 or raw[:4] != ROUTE_MAGIC:
-        return None
-    version, layers, experts, flags, n_parts = struct.unpack_from("<5I", raw, 4)
-    if version != ROUTE_VERSION or not layers or not experts or not 1 <= n_parts <= ROUTE_PARTS:
+    if len(raw) > most:
         return None
     n, at, parts = layers * experts, 24, []
     for _ in range(n_parts):
