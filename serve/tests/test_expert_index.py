@@ -3,6 +3,8 @@ bytes tests/core/route_vector_test.cpp checks the engine writes), ProcessEngine.
 file it writes, the PLACE line, a cancel that becomes STOP), and the mock engine's counterpart."""
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import struct
 import subprocess
@@ -11,12 +13,27 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
+
+from serve.config import check_engine_flags
 from serve.engine.mock import MockEngine
-from serve.engine.process import ProcessEngine, read_route, write_want
+from serve.engine.modelfile import with_index_dir
+from serve.engine.process import ProcessEngine, read_route, write_route, write_want
+from serve.frontend import ChatTemplate
+from serve.handler import serve
+from serve.index.paths import paths_in_play, texts_in_play
+from serve.index.store import TOP, ProjectIndex, layer_shares, sparse_top
+from serve.index.walk import denied, project_files, read_text
+from serve.service import Service
 from serve.util.text import ByteTokenizer
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class Keys(unittest.TestCase):
@@ -181,6 +198,365 @@ class Mock(unittest.TestCase):
             self.assertEqual(len(m.places), 1)
             m.place_s = 0.0
             self.assertEqual(m.place(r, threading.Event())["stopped"], 0)
+
+
+# ---- the server's index: store, paths in play, walk, placement, learning and the indexer ----
+
+def shares(layers: int, experts: int, picks: dict) -> np.ndarray:
+    """Per-layer shares of a routing given as {pair index: count}."""
+    return layer_shares(picks, layers, experts)
+
+
+class Store(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_round_trip_and_size(self):
+        rng = np.random.default_rng(1)
+        p = ProjectIndex(self.dir / "p", "/work/proj")
+        p.fit(48, 512)
+        read = rng.random(48 * 512).astype(np.float32)
+        work = rng.random(48 * 512).astype(np.float32)
+        p.set_read("src/a.cpp", {"sha256": "ab", "size": 3, "mtime": 1.5, "tokens": 9}, shares(48, 512, dict(enumerate(read))))
+        p.learn(["src/a.cpp", "src/b.cpp"], shares(48, 512, dict(enumerate(work))))
+        p.save()
+        self.assertFalse(p.dirty)
+        q = ProjectIndex.load(self.dir / "p", "/work/proj")
+        self.assertEqual((q.layers, q.experts, q.learned, sorted(q.files)), (48, 512, 1, ["src/a.cpp", "src/b.cpp"]))
+        self.assertEqual(q.files["src/a.cpp"]["tokens"], 9)
+        self.assertEqual(len(q.files["src/a.cpp"]["read"][0]), 48 * TOP)          # the top of each layer
+        np.testing.assert_allclose(q.file_vector("src/b.cpp"), p.file_vector("src/b.cpp"), rtol=2e-3, atol=1e-6)
+        np.testing.assert_allclose(q.root_vector(), p.root_vector(), rtol=2e-3, atol=1e-6)
+        # four vectors of 48 x 64 pairs at 4 bytes (uint16 pair, float16 weight), plus the head
+        self.assertLess(q.bytes_on_disk(), 4 * 48 * TOP * 4 + 4096)
+        meta = json.loads((self.dir / "p" / "meta.json").read_text())
+        self.assertEqual((meta["root"], meta["files"]), ("/work/proj", 2))
+
+    def test_a_broken_file_or_other_dimensions_start_again(self):
+        p = ProjectIndex(self.dir / "p", "/r")
+        p.fit(2, 8)
+        p.set_read("a", {"sha256": "x"}, shares(2, 8, {1: 1.0}))
+        p.save()
+        raw = (self.dir / "p" / "index.bin").read_bytes()
+        (self.dir / "p" / "index.bin").write_bytes(raw[:-1])
+        self.assertEqual(ProjectIndex.load(self.dir / "p", "/r").files, {})
+        p.fit(3, 8)                                   # another model's dimensions
+        self.assertEqual((p.files, p.layers), ({}, 3))
+
+    def test_aggregates_and_the_lookup_chain(self):
+        p = ProjectIndex(self.dir / "p", "/r")
+        p.fit(2, 8)
+        a, b, x = shares(2, 8, {1: 1.0, 9: 1.0}), shares(2, 8, {2: 1.0, 10: 1.0}), shares(2, 8, {5: 1.0, 13: 1.0})
+        for rel, v in (("src/a.cpp", a), ("src/b.cpp", b), ("docs/x.md", x)):
+            p.set_read(rel, {"sha256": rel}, v)
+        np.testing.assert_allclose(p.folder_vector("src"), (a + b) / 2)
+        root = (a + b + x) / 3
+        np.testing.assert_allclose(p.root_vector(), root, rtol=1e-6)
+        want, used = p.want([("file", "src/a.cpp")], files=True)
+        np.testing.assert_allclose(want, a + 0.25 * root, rtol=1e-3)
+        self.assertEqual(used, ["src/a.cpp"])
+        want, used = p.want([("file", "src/new.cpp"), ("dir", "docs")], files=True)   # its folder, then a folder
+        np.testing.assert_allclose(want, (a + b) / 2 + 0.5 * x + 0.25 * root, rtol=1e-3)
+        self.assertEqual(used, ["src/new.cpp", "docs"])
+        want, used = p.want([("file", "src/a.cpp")], files=False)                    # the project's alone
+        np.testing.assert_allclose(want, root, rtol=1e-6)
+        self.assertEqual(used, [])
+        p.learn([], b)                                # once learned, the project's vector is its requests'
+        np.testing.assert_allclose(p.root_vector(), b, rtol=1e-3)
+        p.learn([], a)
+        np.testing.assert_allclose(p.root_vector(), 0.8 * b + 0.2 * a, rtol=1e-3)
+
+    def test_the_top_of_each_layer_is_kept(self):
+        dense = shares(2, 200, {i: float(i + 1) for i in range(400)})
+        idx, w = sparse_top(dense, 2, 200, TOP)
+        self.assertEqual(len(idx), 2 * TOP)
+        self.assertEqual(set(idx.tolist()), set(range(200 - TOP, 200)) | set(range(400 - TOP, 400)))
+
+
+class Paths(unittest.TestCase):
+    FILES = ["src/glob.cpp", "src/platform/win32_backend.cpp", "tests/README.md", "docs/README.md", "include/tw/glob.hpp"]
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.p = ProjectIndex(self.root / ".idx", str(self.root))
+        self.p.fit(2, 8)
+        for rel in self.FILES:
+            self.p.set_read(rel, {"sha256": rel}, shares(2, 8, {1: 1.0}))
+
+    def found(self, req):
+        return paths_in_play(texts_in_play(req), self.p.names(), str(self.root))
+
+    def test_user_text_then_tool_calls_newest_first(self):
+        req = {"messages": [
+            {"role": "user", "content": "open the old one"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read", "arguments": '{"path": "src/glob.cpp"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "include/tw/glob.hpp is not named here"},
+            {"role": "user", "content": "now fix win32_backend.cpp:42, and README.md."}]}
+        self.assertEqual(self.found(req), [("file", "src/platform/win32_backend.cpp"), ("file", "src/glob.cpp")])
+
+    def test_exact_paths_folders_and_absolute_ones(self):
+        inside = str(self.root / "docs" / "README.md")
+        req = {"messages": [{"role": "user", "content": f"see ./docs/README.md and src/platform/ and {inside} "
+                                                        f"but not /elsewhere/src/glob.cpp"}]}
+        self.assertEqual(self.found(req), [("file", "docs/README.md"), ("dir", "src/platform")])
+
+    def test_anthropic_and_responses_shapes(self):
+        anth = {"messages": [{"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t", "name": "Read", "input": {"file_path": "include/tw/glob.hpp"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "src/glob.cpp"}]}]}
+        self.assertEqual(self.found(anth), [("file", "include/tw/glob.hpp")])
+        resp = {"input": [{"role": "user", "content": [{"type": "input_text", "text": "look"}]},
+                          {"type": "function_call", "name": "shell", "arguments": '{"cmd": ["cat", "src/glob.cpp"]}'}]}
+        self.assertEqual(self.found(resp), [("file", "src/glob.cpp")])
+
+    def test_a_file_on_disk_the_index_does_not_hold(self):
+        (self.root / "new").mkdir()
+        (self.root / "new" / "thing.py").write_text("x = 1\n")
+        self.assertEqual(self.found({"messages": [{"role": "user", "content": "edit new/thing.py"}]}),
+                         [("file", "new/thing.py")])
+        self.assertEqual(self.found({"messages": [{"role": "user", "content": "edit ../thing.py"}]}), [])
+
+    def test_at_most_eight(self):
+        many = " ".join(f"f{i}.txt" for i in range(20))
+        for i in range(20):
+            self.p.set_read(f"f{i}.txt", {"sha256": str(i)}, shares(2, 8, {1: 1.0}))
+        self.assertEqual(len(self.found({"messages": [{"role": "user", "content": many}]})), 8)
+
+
+class Walk(unittest.TestCase):
+    def test_secrets_binaries_and_other_encodings_are_not_read(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        files = {"src/a.py": b"x = 1\n", ".env.local": b"KEY=1\n", "keys/server.pem": b"-", "aws_secret.txt": b"s",
+                 "id_rsa": b"k", ".hidden/x.py": b"y = 2\n", "blob.bin": b"\x00\x01", "latin.txt": b"caf\xe9\n"}
+        for rel, data in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(data)
+        self.assertTrue(denied(".ssh/config") and denied("a/My_Credentials.json") and not denied("src/key_test.py"))
+        rels = project_files(str(root), 100)
+        self.assertEqual(rels, ["blob.bin", "latin.txt", "src/a.py"])       # names first, content when read
+        self.assertEqual([read_text(str(root / r))[0] is not None for r in rels], [False, False, True])
+        self.assertEqual(project_files(str(root), 1), ["blob.bin"])
+
+    @unittest.skipIf(shutil.which("git") is None, "git is not installed")
+    def test_a_work_tree_lists_what_git_does(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / ".gitignore").write_text("build/\n")
+        (root / "build").mkdir()
+        (root / "build" / "out.txt").write_text("x\n")
+        (root / "main.c").write_text("int main(void) { return 0; }\n")
+        self.assertEqual(project_files(str(root), 100), [".gitignore", "main.c"])
+
+
+class Config(unittest.TestCase):
+    def test_true_takes_the_model_cache_folder(self):
+        cdir = Path("/cache/model")
+        self.assertEqual(with_index_dir(["--expert-index", "--kv", "int8"], cdir),
+                         ["--expert-index", str(cdir / "expert-index"), "--kv", "int8"])
+        self.assertEqual(with_index_dir(["--expert-index"], cdir), ["--expert-index", str(cdir / "expert-index")])
+        self.assertEqual(with_index_dir(["--expert-index", "D:/mine"], cdir), ["--expert-index", "D:/mine"])
+        self.assertEqual(with_index_dir(["--kv", "int8"], cdir), ["--kv", "int8"])
+
+    def test_an_engine_without_the_flag_stops_the_start(self):
+        with self.assertRaises(ValueError):
+            check_engine_flags(["--expert-index", "x"], {"--kv"}, "models[0]")
+
+
+SCRIPT = "a reply that runs on for well over sixteen tokens of decode routing"
+
+
+class IndexServer(unittest.TestCase):
+    """The server with the mock engine and an index directory, and a small project on disk."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.proj = self.tmp / "proj"
+        for rel, text in (("src/a.cpp", "int a;\n"), ("src/b.cpp", "int b;\n"), ("docs/n.md", "# notes\n"),
+                          (".env", "KEY=1\n")):
+            (self.proj / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.proj / rel).write_text(text)
+        self.tok = ByteTokenizer()
+        self.engine = MockEngine(self.tok, SCRIPT, max_context=4096, index_dir=self.tmp / "idx")
+        self.svc = Service(self.engine, self.tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.svc.answer_room = 0
+        self.addCleanup(self.svc.index.close)
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+
+    def call(self, method, path, body=None, headers=None):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Content-Type": "application/json", **(headers or {})}, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def chat(self, content, project=True, path="/v1/chat/completions"):
+        head = {"x-basalt-project": str(self.proj)} if project else {}
+        return self.call("POST", path, {"model": "basalt", "messages": [{"role": "user", "content": content}]}, head)
+
+    def test_a_request_in_a_project_reports_its_routing_and_teaches_the_index(self):
+        status, _ = self.chat("what does src/a.cpp do")
+        self.assertEqual(status, 200)
+        name = self.engine.requests[-1][1].get("route")
+        self.assertTrue(name)
+        self.assertFalse((self.tmp / "idx" / f"{name}.route").exists())      # read and removed
+        p = self.svc.index.project(str(self.proj))
+        self.assertEqual((p.learned, p.files["src/a.cpp"]["learned"]), (1, 1))
+        self.svc.index.save_all()
+        self.assertTrue(list((self.tmp / "idx" / "projects").glob("*/index.bin")))
+        self.assertEqual(sorted(str(x.relative_to(self.proj)).replace("\\", "/") for x in self.proj.rglob("*")
+                                if x.is_file()), [".env", "docs/n.md", "src/a.cpp", "src/b.cpp"])   # nothing written there
+        self.chat("no project")
+        self.chat("again", project=False)
+        self.assertNotIn("route", self.engine.requests[-1][1])
+        self.call("POST", "/v1/messages", {"model": "basalt", "max_tokens": 64, "project": str(self.proj),
+                                           "messages": [{"role": "user", "content": "the body names it"}]})
+        self.assertIn("route", self.engine.requests[-1][1])
+
+    def test_mixed_and_throwaway_routes_teach_nothing(self):
+        index = self.svc.index
+        for flags in (1, 2):
+            ticket = index.ticket(index.context(str(self.proj), {}))
+            write_route(self.tmp / "idx" / f"{ticket['name']}.route", 2, 8,
+                        [{"rows": 3, "count": {1: 3.0}}, {"rows": 40, "count": {2: 40.0}}], flags)
+            index.took(ticket)
+            index.finished(ticket)
+            self.assertTrue(ticket["skip"])
+        self.assertEqual(index.project(str(self.proj)).learned, 0)
+
+    def test_an_announce_places_the_project(self):
+        status, body = self.call("POST", "/v1/project/open", {"path": str(self.proj)})
+        self.assertEqual((status, body["status"]), (200, "no_index"))      # nothing learned or read yet
+        self.chat("hello")
+        self.svc.index.current = None                                       # the engine went to another project
+        status, body = self.call("POST", "/v1/project/open", {"path": str(self.proj / "src")})
+        self.assertEqual((status, body["status"], body["root"]), (200, "placed", os.path.realpath(self.proj)))
+        self.assertGreater(body["moved"], 0)
+        self.assertEqual(len(self.engine.places), 1)
+        self.assertEqual(self.call("POST", "/v1/project/open", {"path": str(self.proj)})[1]["status"], "kept")
+        self.assertEqual(self.call("POST", "/v1/project/open", {"path": str(self.tmp / "missing")})[0], 400)
+        self.chat("next")
+        self.assertEqual(self.svc.history[-1]["placement"]["moved"], body["moved"])   # the request after it says so
+
+    def test_a_request_stops_a_placement(self):
+        self.chat("hello")
+        self.engine.place_s = 10.0
+        out = {}
+        t = threading.Thread(target=lambda: out.update(body=self.call("POST", "/v1/project/open",
+                                                                       {"path": str(self.proj)})[1]))
+        start = time.monotonic()
+        t.start()
+        while not self.engine.places:
+            self.assertLess(time.monotonic() - start, 5)
+            time.sleep(0.005)
+        status, _ = self.chat("a real request")
+        t.join(5)
+        self.assertEqual(status, 200)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(out["body"]["status"], "stopped")
+        self.assertEqual(self.svc.index.stats["stopped"], 1)
+
+    def test_a_draft_in_another_project_places_it(self):
+        self.chat("hello")
+        self.svc.index.current = None
+        head = {"x-basalt-project": str(self.proj)}
+        draft = {"model": "basalt", "messages": [{"role": "user", "content": "how does src/b"}]}
+        status, body = self.call("POST", "/v1/ahead/prefill", draft, head)
+        self.assertEqual((status, body["status"], body["placement"]["status"]), (200, "done", "placed"))
+        status, body = self.call("POST", "/v1/ahead/prefill", draft, head)   # the engine works on it now
+        self.assertNotIn("placement", body)
+
+    def test_the_indexer_reads_once_and_then_only_what_changed(self):
+        status, body = self.call("POST", "/v1/project/index", {"path": str(self.proj)})
+        self.assertEqual((status, body["status"], body["total"]), (202, "started", 3))     # .env is never read
+        s = self.wait_index()
+        self.assertEqual((s["state"], s["done"], s["unchanged"], len(self.engine.index_reads)), ("done", 3, 0, 3))
+        self.assertTrue(all(r[1]["keep"] is False for r in self.engine.index_reads))
+        p = self.svc.index.project(str(self.proj))
+        self.assertEqual(sorted(p.files), ["docs/n.md", "src/a.cpp", "src/b.cpp"])
+        self.assertIsNotNone(p.root_vector())
+        self.call("POST", "/v1/project/index", {"path": str(self.proj)})
+        self.assertEqual((self.wait_index()["unchanged"], len(self.engine.index_reads)), (3, 3))
+        (self.proj / "src" / "b.cpp").write_text("int b = 2;\n")
+        (self.proj / "docs" / "n.md").unlink()
+        self.call("POST", "/v1/project/index", {"path": str(self.proj)})
+        s = self.wait_index()
+        self.assertEqual((s["unchanged"], s["removed"], len(self.engine.index_reads)), (1, 1, 4))
+        self.assertEqual(self.call("GET", "/v1/project/index?path=" + urllib.parse.quote(str(self.tmp)))[1]["state"],
+                         "idle")
+
+    def test_the_indexer_stops_and_gives_way(self):
+        self.engine.read_s = 10.0
+        self.call("POST", "/v1/project/index", {"path": str(self.proj)})
+        start = time.monotonic()
+        while not self.engine.reading.is_set():
+            self.assertLess(time.monotonic() - start, 5)
+            time.sleep(0.005)
+        status, _ = self.chat("a request while it reads")         # stops the read; it is read again later
+        self.assertEqual(status, 200)
+        status, body = self.call("DELETE", "/v1/project/index?path=" + urllib.parse.quote(str(self.proj)))
+        self.assertEqual((status, body["state"]), (200, "stopped"))
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(self.svc.index.project(str(self.proj)).files, {})
+
+    def wait_index(self):
+        q = "/v1/project/index?path=" + urllib.parse.quote(str(self.proj))
+        end = time.monotonic() + 10
+        while True:
+            status, s = self.call("GET", q)
+            self.assertEqual(status, 200)
+            if s["state"] != "reading":
+                return s
+            self.assertLess(time.monotonic(), end, s)
+            time.sleep(0.02)
+
+    def test_metrics_status_and_capability(self):
+        self.chat("hello")
+        self.svc.index.current = None
+        self.call("POST", "/v1/project/open", {"path": str(self.proj)})
+        req = urllib.request.Request(self.base + "/metrics?format=prometheus")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            text = r.read().decode()
+        for name, value in (("placements_total", " 1"), ("moved_total", " "), ("place_seconds_total", " "),
+                            ("stopped_total", " 0"), ("files", " "), ("learned_total", " 1")):
+            self.assertIn(f'basalt_expert_index_{name}{{model_name="basalt"}}{value}', text)
+        status = self.call("GET", "/v1/status")[1]["expert_index"]
+        self.assertEqual((status["placements"], status["current"] is not None), (1, True))
+        caps = self.call("GET", "/props")[1]["basalt"]["capabilities"]
+        self.assertIn("expert_index", caps)
+
+    def test_without_the_index_nothing_is_sent_and_the_routes_say_so(self):
+        engine = MockEngine(self.tok, SCRIPT, max_context=4096)
+        svc = Service(engine, self.tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.assertIsNone(svc.index)
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        req = urllib.request.Request(base + "/v1/chat/completions", headers={"Content-Type": "application/json",
+                                                                             "x-basalt-project": str(self.proj)},
+                                     data=json.dumps({"model": "basalt", "messages": [{"role": "user",
+                                                                                       "content": "hi"}]}).encode())
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+        self.assertNotIn("route", engine.requests[-1][1])
+        req = urllib.request.Request(base + "/v1/project/open", data=json.dumps({"path": str(self.proj)}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(e.exception.code, 400)
+        e.exception.close()
 
 
 if __name__ == "__main__":
