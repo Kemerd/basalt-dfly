@@ -274,6 +274,8 @@ bool QfnRuntime::kv_fit(basalt::core::SessionState& s, int64_t cells, std::strin
     if (add <= 0) return true;
     const auto t0 = Clock::now();
     const int64_t had = basalt::core::session_kv_cells(s);
+    // a stopped read's loan, or one on its way back, before the cache gives slots
+    if (shrink && loan_carried() && !settle_loan(e)) return false;
     if (shrink && !kv_drain(e)) return false;
     const int64_t before = xcache.slots();
     size_t free_b = 0, total_b = 0;

@@ -277,6 +277,7 @@ int QfnRuntime::init_after_input() {
 
 QfnRuntime::~QfnRuntime() {
     if (ba_job) { ba_thr.join(); ba_job = false; }
+    if (loan_thr.joinable()) loan_thr.join();
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);

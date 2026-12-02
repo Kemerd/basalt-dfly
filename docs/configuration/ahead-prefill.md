@@ -31,6 +31,10 @@ left to read.
   but a read a request has taken over (below), then take their turn as usual. So do `POST /sleep` and an unload
   (`POST /unload`, `/v1/unload`). A client that hangs up stops its own draft. A read stops at the next
   layer of the prefill chunk it is on: the chunk is dropped, and the conversation is as its last checkpoint left it.
+  A read that is stopped, or that no reply follows, answers before the expert slots it borrowed are filled again:
+  a request that follows at once reads on in them, and an idle engine fills them. A reply starts while its read's
+  borrowed slots are still being filled (one card, adaptive tier): until they are, their experts are computed from
+  RAM.
 - **The request that sends a draft follows it.** A chat, messages or responses request whose prompt extends the draft
   its own session is reading lets that read end, up to 30 s and the chunk then in flight, and then reads only what is
   left, since stopping it would only make the request read the same tokens again. From then on the read is that

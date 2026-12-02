@@ -227,6 +227,8 @@ public:
     void place_command(const std::string& cmd, std::string& e) override;
     void sleep_command(bool down, std::string& e) override;
     void between_requests(const std::string& line) override;
+    bool loan_carried() const override { return loan_kept || !loan_back.empty(); }
+    bool settle_loan(std::string& e) override;
     Flow run_request() override;
     int batch_check();
     bool slot0_solo() const override { return slot0_is_solo; }
@@ -269,6 +271,27 @@ private:
         bool own_now = false;            // the prompt path's layout sits in `own` now
     };
     std::vector<PfPart> pf_parts{};
+    // a stopped read's loan is still out: the next read takes it over, anything else has it settled first
+    bool loan_kept{};
+    /// The copies that put a part's lent experts back in their slots, queued (`assign`: their table entries too),
+    /// and the wait for them, which ends the part's loan.
+    bool refill_issue(PfPart& p, std::string& e, bool assign = true);
+    bool refill_wait(PfPart& p, std::string& e);
+    // A loan on its way back beside the windows: a thread copies its experts into their slots one at a time (a
+    // window's own uploads share the card's copy queue and go between them), and they are computed from their RAM
+    // copies until they land, which is before window `loan_due` of the reply (a fixed window, so the same request
+    // rounds the same way whatever the copies' timing) or at the next thing that needs every slot.  No adaptive
+    // round starts meanwhile: a swap would move a RAM copy the thread still reads, on the stream it copies on.
+    std::vector<std::pair<int32_t, int32_t>> loan_back{};
+    JobRunner loan_thr{};
+    std::string loan_err{};   // the thread's failure, read after its join
+    int64_t loan_age{}, loan_due{};
+    static constexpr int64_t kLoanSlotsPerWindow = 128;   // about what the link copies while one window runs
+    /// Whether the one part's loan can come back beside the windows: one card, an adaptive tier (a pinned one keeps
+    /// its residency, and so its rounding, fixed), and a RAM copy of every lent expert.
+    bool loan_can_return();
+    bool loan_return(std::string& e);
+    bool loan_land(std::string& e);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;

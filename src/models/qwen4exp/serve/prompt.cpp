@@ -71,25 +71,94 @@ bool QfnRuntime::split_region(PromptStage& st, int64_t cells, int64_t chunk, int
 // its own cache and its own device - a slot refilled into the wrong cache would leave that stage's cache
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
-bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) {
+bool QfnRuntime::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
-        const uint8_t* b = runtime_.srcp->blob(i / runtime_.g.n_expert, i % runtime_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / runtime_.g.n_expert);
+        const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
+        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
         if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
             return false;
-        if (assign) runtime_.host_res[(size_t) i] = slot;
+        if (assign) host_res[(size_t) i] = slot;
     }
     return true;
 }
 
-bool QfnRequest::refill_wait(PfPart& p, std::string& e) {
+bool QfnRuntime::refill_wait(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
     if (!p.cache->sync_queued(e)) return false;
     p.lent.clear();
     p.lent_chunk = 0;
     return true;
 }
+
+bool QfnRuntime::loan_can_return() {
+    if (batch_on() || !stages.empty() || pf_parts.size() != 1 || pf_parts[0].lent.empty()) return false;
+    if (drive.d.usage.empty() || adapt_stream == nullptr || peer.valid() || !xpeers.empty() || !src.complement_ready())
+        return false;
+    for (const auto& [i, slot] : pf_parts[0].lent)
+        if (!src.has_resident(i / g.n_expert, i % g.n_expert)) return false;
+    return true;
+}
+
+// The loan starts its way back: its entries wait in loan_back, their experts not resident (as the loan left them)
+// until loan_land, while the thread copies them.
+bool QfnRuntime::loan_return(std::string& e) {
+    PfPart& p = pf_parts[0];
+    if (!loan_land(e)) return false;
+    loan_back = std::move(p.lent);
+    p.lent.clear();
+    p.lent_chunk = 0;
+    loan_kept = false;
+    loan_age = 0;
+    loan_due = 1 + (int64_t) loan_back.size() / kLoanSlotsPerWindow;
+    loan_err.clear();
+    loan_thr.run([this, &p] {
+        const basalt::core::OnDevice on(p.dev);
+        for (const auto& [i, slot] : loan_back) {
+            const int64_t layer = i / g.n_expert;
+            const uint8_t* b = srcp->blob(layer, i % g.n_expert);
+            const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer);
+            if (b == nullptr) loan_err = "a lent expert has no host copy";
+            else if (p.cache->fill_slot(slot, b, (void*) adapt_stream, loan_err, nb) &&
+                     cudaStreamSynchronize(adapt_stream) != cudaSuccess)
+                loan_err = std::string("a loan's copies: ") + cudaGetErrorString(cudaGetLastError());
+            if (!loan_err.empty()) return;
+        }
+    });
+    return true;
+}
+
+// The copies are waited for and their experts are resident again, on the host's table and the device's.
+bool QfnRuntime::loan_land(std::string& e) {
+    if (loan_back.empty()) return true;
+    if (loan_thr.joinable()) loan_thr.join();
+    if (!loan_err.empty()) {
+        e = loan_err;
+        return false;
+    }
+    for (const auto& [i, slot] : loan_back) host_res[(size_t) i] = slot;
+    loan_back.clear();
+    res_upload();
+    return true;
+}
+
+// The loan a stopped read left out goes back: every lent expert into its slot, then the table on the device.
+bool QfnRuntime::settle_loan(std::string& e) {
+    if (!loan_land(e)) return false;
+    loan_kept = false;
+    bool any = false;
+    for (PfPart& p : pf_parts) {
+        if (p.lent.empty()) continue;
+        if (!refill_issue(p, e) || !refill_wait(p, e)) return false;
+        any = true;
+    }
+    if (any) res_upload();
+    return true;
+}
+
+bool QfnRequest::refill_issue(PfPart& p, std::string& e, bool assign) { return runtime_.refill_issue(p, e, assign); }
+
+bool QfnRequest::refill_wait(PfPart& p, std::string& e) { return runtime_.refill_wait(p, e); }
 
 bool QfnRequest::refill_one(PfPart& p, std::string& e) {
     if (p.lent.empty()) return true;
@@ -134,6 +203,7 @@ bool QfnRequest::refill(std::string& e) {
     }
     if (n_parts > 0) runtime_.res_upload();
     ov_copied = false;
+    runtime_.loan_kept = false;
     return true;
 }
 
@@ -147,6 +217,8 @@ bool QfnRequest::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // an idle engine.
     beside_ = runtime_.batch_on() && runtime_.stages.empty() &&
               (tokens > runtime_.kReadAlone || resumed_chunk > 0);
+    runtime_.loan_kept = false;   // a loan a stopped read left out is this read's from here
+    if (!runtime_.loan_land(e)) return false;   // one on its way back lands before its slots are lent again
     if (runtime_.pf_parts.empty()) return true;                     // its own buffers: nothing to lend
     // the ring depth this read's layout uses; every size computed below (and the layout) follows it, and
     // the full depth is restored on the way out for the sizing done elsewhere

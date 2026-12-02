@@ -148,6 +148,9 @@ inline int QfnRequest::before_window(int T, int64_t) {
         // applied beside the draft before it (apply_thr) when their copies are done; what that moved to the
         // peer lands one window later
         if (apply_thr.joinable()) apply_thr.join();
+        // a loan on its way back lands before its window, waited for there
+        if (!runtime_.loan_back.empty() && ++runtime_.loan_age >= runtime_.loan_due && !runtime_.loan_land(runtime_.err))
+            return 2;
         if (copy_live && copy_done) {   // the RAM copies are done: their bookkeeping, between windows
             basalt::core::decode_events().tag(1u << 3);
             runtime_.src.commit_exchanges();
@@ -223,7 +226,8 @@ inline void QfnRequest::tier_before(int T, int e0, bool from_sfx) {
                               p + T + runtime_.S_mtp + 64 < runtime_.o.max_context;
         // the window's adaptive step, decided before it runs (the window changes none of its inputs)
         adapt_ok = true;
-        do_adapt = !runtime_.drive.d.usage.empty() && req_keep && ((runtime_.rounds + 1) % runtime_.o.adapt_every) == 0 &&
+        do_adapt = !runtime_.drive.d.usage.empty() && req_keep && runtime_.loan_back.empty() &&
+                              ((runtime_.rounds + 1) % runtime_.o.adapt_every) == 0 &&
                               (runtime_.adapt_fast ? runtime_.xq_stage == 0
                                           : (runtime_.pending.empty() && !copy_live && !runtime_.src.exchanges_staged()));
     adapt_early = false;

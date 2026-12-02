@@ -111,6 +111,15 @@ Flow Runtime::dispatch() {
         // waits
         bool got = false, parking = true;
         std::string pe;
+        // a stopped read's loan: a text request that follows at once reads on in it, and with no line in time it goes
+        // back before the idle work below
+        if (loan_carried()) {
+            const int r = next_line_within(line, kLoanHoldMs);
+            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            got = r == 1;
+            const bool text_request = got && (line.rfind("GEN ", 0) == 0 || line.rfind("GENT ", 0) == 0);
+            if (!text_request && !settle_loan(pe)) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
+        }
         while (!got && (disk.enabled() || parking)) {
             const int r = next_line_within(line, 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }

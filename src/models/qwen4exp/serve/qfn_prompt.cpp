@@ -11,7 +11,7 @@ bool QfnRequest::prompt_begin() {
     il_parts = 0;   // the slots' windows run between this prompt's chunks
     il_ms = 0;
     runtime_.apply_pending(true);
-    return runtime_.xq_drain();
+    return runtime_.xq_drain() && runtime_.loan_land(runtime_.err);
 }
 
 Flow QfnRequest::set_sampling() {
@@ -88,7 +88,12 @@ Flow QfnRequest::read_to(int64_t to) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
         if (!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) { rto = p0; fold_p0 = p0; }
     }
-    if (win && !refill(runtime_.err)) {
+    if (runtime_.halted()) {   // stopped before this part began: nothing is lent or laid out for it
+        cancelled = true;
+        return Flow::quit;
+    }
+    // the windows compute a lent expert from its RAM copy while the loan is on its way back
+    if (win && !(!ov_copied && runtime_.loan_can_return() ? runtime_.loan_return(runtime_.err) : refill(runtime_.err))) {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
@@ -162,7 +167,15 @@ Flow QfnRequest::read_to(int64_t to) {
 
 Flow QfnRequest::prompt_end() {
     runtime_.sp.set_ple_warm(nullptr, 0, 0, 0);
-    if (!refill(runtime_.err)) {
+    // A read that was stopped, or that no reply follows (max_new 0), answers before its lent slots are filled again:
+    // the loan stays out for the request that follows at once, which reads on in the same slots, and goes back when
+    // anything else comes first (the command loop sees to it).  A reply starts while its loan is on its way back.
+    // One card and no slot decoding: the one case in which the loan is one part's.
+    const bool one_loan = yielded_at < 0 && !ov_copied && !runtime_.batch_on() && runtime_.stages.empty() &&
+                          runtime_.pf_parts.size() == 1 && !runtime_.pf_parts[0].lent.empty();
+    if (one_loan && (cancelled || max_new == 0)) {
+        runtime_.loan_kept = true;
+    } else if (!(one_loan && runtime_.loan_can_return() ? runtime_.loan_return(runtime_.err) : refill(runtime_.err))) {
         std::printf("ERR refilling a lent slot failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }

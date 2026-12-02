@@ -121,6 +121,14 @@ public:
         e = "PLACE: start the engine with --expert-index";
     }
     virtual void between_requests(const std::string& line) = 0;
+    /// Whether a stopped prompt read left what it borrowed out, for a text request that follows within kLoanHoldMs
+    /// to read on in; settle_loan gives it back, and is called before anything else runs.
+    virtual bool loan_carried() const { return false; }
+    virtual bool settle_loan(std::string& e) {
+        (void) e;
+        return true;
+    }
+    static constexpr int kLoanHoldMs = 20;
     virtual Flow run_request() = 0;
     virtual void solo_draft_back(bool) {}
     /// Whether a capture or a read of `need` bytes of RAM may go ahead: only while the RAM guard reads its level as ok,
