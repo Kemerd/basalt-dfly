@@ -178,6 +178,28 @@ class Place(unittest.TestCase):
         self.assertEqual(out["stopped"], 1)
         self.assertEqual(lines.read_text().splitlines().count("STOP"), 2)
 
+    def test_stop_place_writes_stop_at_once_between_placing_and_place(self):
+        # as preempt_drafts does: the STOP goes out from the request's thread, not at the placement's next poll
+        engine, lines, d = self.engine()
+        out, done = {}, threading.Event()
+
+        def run():
+            out.update(engine.place({"layers": 3, "experts": 8, "count": {1: 1.0}}, threading.Event(), step=1,
+                                    timeout=10))
+            done.set()
+
+        threading.Thread(target=run, daemon=True).start()
+        time.sleep(0.6)                                    # the fake printed PLACING at 0.3 s and waits for a STOP
+        self.assertFalse(done.is_set())
+        t = time.monotonic()
+        engine.stop_place()
+        self.assertTrue(done.wait(5), "stop_place did not end the placement")
+        self.assertLess(time.monotonic() - t, 0.04)        # one pipe round trip, not a 50 ms poll
+        self.assertEqual((out["stopped"], lines.read_text().splitlines().count("STOP")), (1, 1))
+        engine.stop_place()                                # none runs: nothing is written
+        time.sleep(0.05)
+        self.assertEqual(lines.read_text().splitlines().count("STOP"), 1)
+
     def test_route_keys_reach_the_gen_line(self):
         engine, lines, d = self.engine()
         list(engine.generate([1, 2, 3], 1, {"route": "r1", "keep": False}, threading.Event()))

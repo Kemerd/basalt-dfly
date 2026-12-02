@@ -1311,6 +1311,10 @@ class Service:
         stop = getattr(self.engine, "stop_draft", None)
         if stop is not None and not kept:
             stop()
+        # a placement stops now, even after a draft's read a request waits for (it runs only after that read ended)
+        stop = getattr(self.engine, "stop_place", None)
+        if stop is not None:
+            stop()
 
     @contextlib.contextmanager
     def idle_turn(self, stop, holding: bool = False):

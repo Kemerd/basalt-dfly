@@ -929,9 +929,9 @@ class ProcessEngine:
               timeout: float | None = None) -> dict:
         """PLACE: write `want` ({layers, experts} with `parts` as read_route gives them, or one `count`) as a want file
         in the index directory and move its experts into the VRAM tier between requests, in steps (`top` per layer,
-        at most `most`, `step` at a time). `cancel` set sends STOP, which ends it after the step in flight (sent again
-        at PLACING when it came first). The PLACE line's facts. Caller holds the service FIFO. ValueError: no index,
-        or the engine's refusal."""
+        at most `most`, `step` at a time). stop_place(), or `cancel` set, sends STOP, which ends it after the step in
+        flight (sent again at PLACING when it came first). The PLACE line's facts. Caller holds the service FIFO.
+        ValueError: no index, or the engine's refusal."""
         if not self.index_dir:
             raise ValueError("PLACE: the engine runs without --expert-index")
         if getattr(self, "batch", 0):
@@ -946,13 +946,20 @@ class ProcessEngine:
                 counts[i] = counts.get(i, 0.0) + c
         write_want(Path(self.index_dir) / f"{name}.want", want["layers"], want["experts"], counts)
         settings = "".join(f" {k}={int(v)}" for k, v in (("top", top), ("max", most), ("step", step)) if v is not None)
-        self._send(f"PLACE {name}{settings}")
+        with self.wlock:
+            try:
+                self.proc.stdin.write(f"PLACE {name}{settings}\n")
+                self.proc.stdin.flush()
+            except (OSError, ValueError, AttributeError):
+                raise self._died() from None
+            self._place_on, self._place_stops = True, 0   # stop_place() writes STOP from here on
         deadline = time.monotonic() + (self.PLACE_TIMEOUT_S if timeout is None else timeout)
         asked = False
         try:
             while True:
                 if cancel.is_set() and not asked:
-                    self._send("STOP")
+                    if not self._place_stops:           # (none from stop_place yet)
+                        self.stop_place()
                     asked = True
                 try:
                     line = self.lines.get(timeout=0.05)
@@ -966,8 +973,8 @@ class ProcessEngine:
                 line = line.strip()
                 if line.startswith("ERR"):
                     raise ValueError(line[4:].strip() or "the engine refused the PLACE command")
-                if line.startswith("PLACING ") and asked:
-                    self._send("STOP")                  # the one sent before the steps began was dropped
+                if line.startswith("PLACING ") and self._place_stops:
+                    self.stop_place()                   # the one sent before the steps began was dropped
                 if line.startswith("PLACE "):
                     out = {}
                     for kv in line.split()[2:]:
@@ -975,6 +982,8 @@ class ProcessEngine:
                         out[k] = float(v) if "." in v else int(v)
                     return out
         finally:
+            with self.wlock:
+                self._place_on = False
             try:
                 (Path(self.index_dir) / f"{name}.want").unlink()
             except OSError:
@@ -2161,11 +2170,27 @@ class ProcessEngine:
             if not getattr(self, "_draft_on", False):
                 return
             self._draft_stops += 1
-            try:
-                self.proc.stdin.write("STOP\n")
-                self.proc.stdin.flush()
-            except (OSError, ValueError, AttributeError):
-                pass                                    # the pipe is gone: the read's own loop sees the end
+            self._stop_line()
+
+    def stop_place(self) -> None:
+        """Stop a running placement (PLACE) after its step in flight, ahead of a request that needs the engine; nothing
+        when none runs. A STOP that reaches the engine before PLACING is sent again then (place)."""
+        lock = getattr(self, "wlock", None)
+        if lock is None:
+            return
+        with lock:
+            if not getattr(self, "_place_on", False):
+                return
+            self._place_stops += 1
+            self._stop_line()
+
+    def _stop_line(self) -> None:
+        """Write STOP; the caller holds wlock."""
+        try:
+            self.proc.stdin.write("STOP\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            pass                                        # the pipe is gone: the reader's own loop sees the end
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
         """Yield token ids, and None as a 10 s heartbeat while the engine is quiet. An early-leaving consumer or
