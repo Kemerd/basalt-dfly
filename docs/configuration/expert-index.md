@@ -17,8 +17,9 @@ in a project or a draft comes from one the engine was not working on.
   for the indexer also the prompt cache (`prompt-cache` above 0) and a conversation cache (`conversation-cache-mib` or
   `conversation-cache-disk-mib` above 0).
 
-Without the key nothing changes: no request carries a routing report, nothing is placed, and greedy output is the same
-as without this feature.
+Without the key no request carries a routing report and nothing is placed. Greedy output matched the build before this
+feature on 3 requests with `adapt-swaps 0`. With the adaptive tier on, that build's greedy output already differed
+between two runs of its own, so no such comparison holds there.
 
 ## What it does
 
