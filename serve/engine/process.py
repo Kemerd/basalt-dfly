@@ -2087,20 +2087,30 @@ class ProcessEngine:
             with self.slot_cv:
                 self.slot_cv.notify_all()
 
-    def _read_ahead(self, prompt: PromptText, cancel, slot: int | None) -> dict | None:
-        """Send the draft's read (on `slot`, or solo) and read its lines to the DONE. A STOP the engine took before
-        the request began is lost, so one sent before RESUME is sent again then. In --batch a request that began
-        waiting for the control lines goes first: it stops a draft that is on (stop_draft), and one not yet sent
-        is not sent (None, as for a `cancel` set before)."""
+    def index_read(self, prompt: PromptText, cancel, route: str, max_new: int = 0) -> dict | None:
+        """The expert index's read of a text: `GENT max_new keep=0 route=NAME`, which leaves no conversation and
+        writes the routing to the index directory's NAME.route. Solo engines only; None when it cannot run now, else
+        its DONE's figures. `cancel` or stop_draft() stops it at once."""
+        if not self.alive() or not self.index_dir or getattr(self, "batch", 0) or not self.info.get("text_prompt") \
+                or not self.can_stop or not ROUTE_NAME.fullmatch(route):
+            return None
+        return self._read_ahead(prompt, cancel, None, keys=f" keep=0 route={route}", max_new=max_new)
+
+    def _read_ahead(self, prompt: PromptText, cancel, slot: int | None, keys: str = " draft=1",
+                    max_new: int = 0) -> dict | None:
+        """Send the draft's read (on `slot`, or solo) and read its lines to the DONE (`keys` and `max_new`: an index
+        read's instead). A STOP the engine took before the request began is lost, so one sent before RESUME is sent
+        again then. In --batch a request that began waiting for the control lines goes first: it stops a draft that
+        is on (stop_draft), and one not yet sent is not sent (None, as for a `cancel` set before)."""
         body = prompt.text
         spans = prompt.byte_spans()
         plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
-        head = "GENT 0" if slot is None else f"SGENT {slot} 0"
+        head = f"GENT {int(max_new)}" if slot is None else f"SGENT {slot} {int(max_new)}"
         with self.wlock:
             if cancel.is_set() or (slot is not None and self.waiting):
                 return None
             try:
-                self.proc.stdin.write(f"{head} draft=1 {len(body.encode('utf-8'))}{plain}\n{body}")
+                self.proc.stdin.write(f"{head}{keys} {len(body.encode('utf-8'))}{plain}\n{body}")
                 self.proc.stdin.flush()
             except (OSError, ValueError, AttributeError):
                 raise self._died() from None

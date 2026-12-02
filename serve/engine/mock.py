@@ -44,9 +44,11 @@ class MockEngine:
         # `place_s`; without it the mock reports no facts (no `info`)
         self.index_dir = index_dir
         if index_dir is not None:
+            Path(index_dir).mkdir(parents=True, exist_ok=True)     # as the engine makes its directory
             self.info = {"expert_index": 1}
         self.places: list[dict] = []                    # each place() call's want, in order
         self.place_s = 0.0
+        self.index_reads: list[tuple[str, dict]] = []   # each index_read()'s text and keys, in order
 
     def queue_depth(self) -> int:
         with self.cv:
@@ -71,6 +73,28 @@ class MockEngine:
                 time.sleep(0.005)
             return {"generated": 0, "prompt_tokens": n, "prompt_ms": 1.0, "decode_ms": 0.0, "finish": "stop",
                     "reused": 0, "prompt_read": n - 1}
+        finally:
+            self.reading.clear()
+
+    def index_read(self, prompt, cancel, route, max_new=0):
+        """ProcessEngine.index_read: `read_s` long like a draft's read, stopped by `cancel` or stop_draft(); writes
+        the route file of a keep=0 read (no decode rows)."""
+        if self.index_dir is None or self.batch:
+            return None
+        ids = prompt.ids()
+        self.index_reads.append((prompt.text, {"route": route, "keep": False, "max_new": max_new}))
+        self._draft_stop.clear()
+        self.reading.set()
+        try:
+            start = time.monotonic()
+            while time.monotonic() - start < self.read_s:
+                if cancel.is_set() or self._draft_stop.is_set():
+                    break
+                time.sleep(0.005)
+            stopped = time.monotonic() - start < self.read_s
+            self._route({"route": route, "keep": False}, ids, [], stopped)
+            return {"generated": 0, "prompt_tokens": len(ids), "prompt_ms": 1.0, "decode_ms": 0.0,
+                    "finish": "cancel" if stopped else "length", "reused": 0, "prompt_read": 0 if stopped else len(ids)}
         finally:
             self.reading.clear()
 
