@@ -601,6 +601,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run a scripted engine instead of the model, for clients and tests (no --model needed)")
     ap.add_argument("--model", help="the .basalt model file: the engine, tokenizer, sampling and vision come from it")
     ap.add_argument("--engine-bin", help=argparse.SUPPRESS)      # set by `basalt serve`
+    # A/B diagnostic of the expert index: named files' own vectors join a placement (off: the project's alone)
+    ap.add_argument("--expert-index-files", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--alias", help="the model name the API reports (default: the name stored in the model file)")
     ap.add_argument("--parallel", type=parallel_count, metavar="N",
                     help=f"requests served at once, 1..{PARALLEL_MAX} (default 1: one at a time); more requests wait "

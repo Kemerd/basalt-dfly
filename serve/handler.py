@@ -57,7 +57,12 @@ OWN_PAGE_ROUTES = {
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
+    "/v1/project/open": "the expert index can be used",
+    "/v1/project/index": "the expert index can be used",
 }
+# the expert index's project header (a body field "project" says the same), and the routes that read it
+PROJECT_HEADER = "x-basalt-project"
+PROJECT_PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/ahead/prefill")
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
 CAPABILITIES = ["answer_now", "logprobs", "documents", "ahead_prefill"]
@@ -144,6 +149,22 @@ def make_handler(target: Service | Router):
                     return v
             v = req.get("session_id") if isinstance(req, dict) else None
             return v if isinstance(v, str) and v else None
+
+        def _project(self, req) -> str | None:
+            """The project folder this request works in (the expert index), from its header or body, else None."""
+            v = (self.headers.get(PROJECT_HEADER) or "").strip()
+            if v:
+                return v
+            v = req.get("project") if isinstance(req, dict) else None
+            return v if isinstance(v, str) and v.strip() else None
+
+        def _index_of(self, req):
+            """The model service a project route names (its "model", else the shown one) and its expert index;
+            ValueError when that index is off."""
+            target = router.shown() if req.get("model") is None else router.service_for(req["model"])
+            if target is None or getattr(target, "index", None) is None:
+                raise ValueError("the expert index is off for this model (expert-index in its config)")
+            return target, target.index
 
         def log_message(self, fmt, *args):
             pass
@@ -530,8 +551,42 @@ def make_handler(target: Service | Router):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, {**router.shown().v1_status(), "models": router.models(), "swap": router.swap_status()})
+            elif path == "/v1/project/index":
+                if self._authorized():
+                    self._index_run(stop=False)
             else:
                 self._json(404, {"error": {"message": "not found"}})
+
+        def do_DELETE(self):
+            if not self._authorized():
+                return
+            if request_path(self.path) == "/v1/project/index":
+                self._index_run(stop=True)
+            else:
+                self._json(404, {"error": {"message": "not found"}})
+
+        def _index_run(self, stop: bool) -> None:
+            """GET (status) or DELETE (stop) /v1/project/index?path=FOLDER[&model=NAME]: the project's latest
+            indexer run, {"state": "idle"} when none ran."""
+            q = parse_qs(urlsplit(self.path).query)
+            try:
+                _, index = self._index_of({"model": q["model"][0]} if "model" in q else {})
+                folder = (q.get("path") or [None])[0]
+                project = index.project(folder)
+                if project is None:
+                    raise ValueError("path: an existing directory")
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            run = index.run_of(folder)
+            if run is None:
+                self._json(200, {"object": "project.index", "root": project.root, "state": "idle",
+                                 "files": len(project.files), "bytes": project.bytes_on_disk()})
+                return
+            if stop:
+                run.stop.set()
+                run.thread.join(timeout=30)
+            self._json(200, run.status())
 
         def do_POST(self):
             if not self._authorized():
@@ -673,6 +728,25 @@ def make_handler(target: Service | Router):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path == "/v1/project/open":               # a session opened in a project: place its experts
+                    target, index = self._index_of(req)
+                    project = index.project(req.get("path"))
+                    if project is None:
+                        raise ValueError("path: an existing directory")
+                    self.turn = router.join_now(target)       # a draft's turn: never queued, loaded or swapped
+                    if self.turn is None:
+                        self._json(200, {"object": "project", "root": project.root,
+                                         "indexed_files": len(project.files), "status": "skipped"})
+                        return
+                    self._json(200, index.opened(req["path"], self._client_cancel()))
+                    return
+                if path == "/v1/project/index":              # start the indexer on a project
+                    _, index = self._index_of(req)
+                    before = index.run_of(req.get("path"))
+                    running = before is not None and before.state == "reading"
+                    run = index.start_run(req.get("path"), req.get("max_files"), req.get("gen", 0))
+                    self._json(202, {"status": "running" if running else "started", **run.status()})
+                    return
                 requested = req.get("model")
                 # llama.cpp's tokenizer routes name no model: the shown one's tokenizer, as /props describes it
                 raw_model_optional = requested is None and path in (
@@ -692,6 +766,10 @@ def make_handler(target: Service | Router):
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
+                # the expert index: the project this request works in and the paths in play (None: none named)
+                index = getattr(self.svc, "index", None)
+                self.svc.request_ctx.index = index.context(self._project(req), req) \
+                    if index is not None and path in PROJECT_PATHS else None
                 with document_sources(self._image_access()):   # a document by URL or path follows the image rules
                     if path == "/v1/responses":
                         self._responses(req)
@@ -790,7 +868,9 @@ def make_handler(target: Service | Router):
                 props["build_info"] = "basalt " + str(version)
             # "video" only where a video can be read: image input on, a model that reads video, FFmpeg found
             props["basalt"] = {"version": str(version) if version else None,
-                               "capabilities": list(CAPABILITIES) + (["video"] if svc.video_on() else [])}
+                               "capabilities": list(CAPABILITIES) + (["video"] if svc.video_on() else [])
+                               + (["expert_index"] if getattr(svc, "index", None) is not None
+                                  and (getattr(svc.engine, "info", {}) or {}).get("expert_index") else [])}
             self._json(200, props)
 
         def _control_body(self) -> bool:
@@ -1480,6 +1560,9 @@ def serve(target: Service | Router, host="127.0.0.1", port=8080) -> ThreadingHTT
     svc = router.front
     svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
     router.start_telemetry()
+    for s in router.services:                      # the expert index's idle work takes a draft's turn
+        if getattr(s, "index", None) is not None:
+            s.index.router = router
     httpd = Server((host, port), make_handler(router))
     httpd.router = router
     httpd.ui_state = UIState(router)

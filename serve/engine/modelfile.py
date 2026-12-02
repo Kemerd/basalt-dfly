@@ -41,6 +41,16 @@ def with_conversation_dir(words: list[str], cdir: Path) -> list[str]:
     return words
 
 
+def with_index_dir(words: list[str], cdir: Path) -> list[str]:
+    """`words` with each `--expert-index` given no directory (a config's `true`) given the model cache folder's
+    `expert-index` (inside `cdir`)."""
+    out = list(words)
+    for i in range(len(out) - 1, -1, -1):
+        if out[i] == "--expert-index" and (i + 1 == len(out) or out[i + 1].startswith("--")):
+            out.insert(i + 1, str(cdir / "expert-index"))
+    return out
+
+
 def _short(v):
     """A GGUF float32 as the shortest decimal that is the same float32 (0.949999988079071 -> 0.95)."""
     if not isinstance(v, float):
@@ -101,7 +111,7 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     meta = json.loads(mf.read("meta"))
     path = os.path.abspath(path)
     cdir = cache_dir(mf)
-    words = with_conversation_dir(list(spec.engine_words), cdir)
+    words = with_index_dir(with_conversation_dir(list(spec.engine_words), cdir), cdir)
     args = ["--model", path]   # settings come from the engine defaults and the server
     args += words
     cdir.mkdir(parents=True, exist_ok=True)

@@ -234,6 +234,21 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
             b.add("basalt_experts", "gauge", "Total number of routed experts.",
                   ml, int(engine["expert_total"]))
 
+        index = m.get("expert_index")
+        if isinstance(index, dict):                     # the expert index (expert-index): placements and learning
+            b.add("basalt_expert_index_placements_total", "counter", "Expert placements run between requests.",
+                  ml, int(index.get("placements") or 0))
+            b.add("basalt_expert_index_moved_total", "counter", "Experts the placements moved into VRAM.",
+                  ml, int(index.get("moved") or 0))
+            b.add("basalt_expert_index_place_seconds_total", "counter", "Time the placements took in seconds.",
+                  ml, float(index.get("place_s") or 0.0))
+            b.add("basalt_expert_index_stopped_total", "counter", "Placements a request stopped.",
+                  ml, int(index.get("stopped") or 0))
+            b.add("basalt_expert_index_learned_total", "counter", "Requests the index learned from.",
+                  ml, int(index.get("learned") or 0))
+            b.add("basalt_expert_index_files", "gauge", "Files the loaded project indexes hold.",
+                  ml, int(index.get("files") or 0))
+
         refused = (m.get("conversation") or {}).get("refused")
         if refused is not None:
             b.add("basalt_conversation_parking_refused_total", "counter",

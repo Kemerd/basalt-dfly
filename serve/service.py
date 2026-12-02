@@ -14,6 +14,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
+from serve.engine.process import ROUTE_KEY
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
@@ -130,7 +131,14 @@ class Service:
         # the turn drafts take one at a time: the fifo solo, this with --batch (there the engine's control lines are
         # the requests' turn, and a draft takes them only when nothing waits)
         self.draft_turn = threading.Lock()
-        self.encodes_waiting = 0                        # images and videos waiting for the fifo (status_lock)
+        # idle work no request asked for (an expert placement, an index read): each one's stop, set by a real request
+        self.idle_stops: set[threading.Event] = set()
+        # the expert index (the engine's --expert-index): projects, placements and learning; None without it
+        self.index = None
+        if getattr(engine, "index_dir", None):
+            from serve.index.manager import ExpertIndex
+            self.index = ExpertIndex(self, engine.index_dir)
+        self.encodes_waiting = 0                       # images and videos waiting for the fifo (status_lock)
         self.vram_cv = threading.Condition()            # guards the queued resize; new requests wait while one is queued
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}
@@ -313,8 +321,11 @@ class Service:
             return None
 
     def stop(self):
-        """Shutdown has begun: a request still in flight no longer restarts the engine."""
+        """Shutdown has begun: a request still in flight no longer restarts the engine; the expert index's runs stop
+        and what it learned is written."""
         self.stopping.set()
+        if self.index is not None:
+            self.index.close()
 
     def load_progress(self) -> dict | None:
         """The running load: {"kind": "weights" | "wake", and for weights "percent", "gib"} from the engine's log, else None."""
@@ -1064,6 +1075,7 @@ class Service:
                 "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
                 "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
+                **({"expert_index": self.index.metrics()} if self.index is not None else {}),
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 
@@ -1130,6 +1142,7 @@ class Service:
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
+            **({"expert_index": self.index.status()} if self.index is not None else {}),
             "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
                          elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic")),
                          **self.vram_state()),
@@ -1241,6 +1254,13 @@ class Service:
                     return out
                 self.last_request_at = time.time()
                 res = read(prompt, stop, session)
+                # the expert index: a draft from a project the engine is not working on places it, in this turn
+                ctx = getattr(self.request_ctx, "index", None)
+                if self.index is not None and ctx and res is not None and res.get("finish") != "cancel" \
+                        and not stop.is_set() and turn is self.fifo:
+                    placement = self.index.after_draft(ctx, stop)
+                    if placement is not None:
+                        out["placement"] = placement
             finally:
                 if got:
                     turn.release()
@@ -1284,9 +1304,78 @@ class Service:
                     run["stop"].set()
                 if mine["next"] is not None:
                     mine["next"]["stop"].set()
+            for idle in self.idle_stops:                # a placement or an index read ends after its step in flight
+                idle.set()
+        if self.index is not None:
+            self.index.request_began()
         stop = getattr(self.engine, "stop_draft", None)
         if stop is not None and not kept:
             stop()
+
+    @contextlib.contextmanager
+    def idle_turn(self, stop, holding: bool = False):
+        """The engine's turn for idle work (a placement, an index read) on a solo engine: yields an event set when
+        `stop` is or a real request arrives (preempt_drafts), or None when the work cannot run now (a request runs or
+        waits, an image waits, the engine is down or asleep, batch slots). `holding`: the caller has the turn."""
+        if getattr(self.engine, "batch", 0) or not self._draft_may_run():
+            yield None
+            return
+        mine = threading.Event()
+        with self.drafts_lock:
+            self.idle_stops.add(mine)
+        got = holding
+        try:
+            while not got and not stop.is_set() and not mine.is_set():
+                got = self.fifo.acquire(timeout=0.05)
+            ok = got and not stop.is_set() and not mine.is_set() and self._draft_may_run()
+            if ok:
+                with self.status_lock:
+                    ok = not (self.status["queued"] or self.encodes_waiting or (self.status.get("busy") and not holding))
+            yield _AnyEvent(stop, mine) if ok else None
+        finally:
+            if got and not holding:
+                self.fifo.release()
+            with self.drafts_lock:
+                self.idle_stops.discard(mine)
+
+    def place_experts(self, want: dict, stop, holding: bool = False, top: int | None = None) -> dict | None:
+        """Move `want`'s experts into the VRAM tier while the engine is idle (ProcessEngine.place): its facts, or None
+        when it cannot run now or the engine refused. A real request stops it after the step in flight."""
+        place = getattr(self.engine, "place", None)
+        if place is None:
+            return None
+        with self.idle_turn(stop, holding) as cancel:
+            if cancel is None:
+                return None
+            try:
+                return place(want, cancel, top=top)
+            except (ValueError, EngineError, EngineDied) as e:
+                print(f"[server] expert index: the engine did not place: {e}", flush=True)
+                return None
+
+    def index_read(self, prompt: PromptText, stop, route: str, max_new: int = 0) -> dict | None:
+        """The expert index's read of a file while the engine is idle (ProcessEngine.index_read): its DONE's figures,
+        or None when it cannot run now. A real request stops it at once."""
+        read = getattr(self.engine, "index_read", None)
+        if read is None:
+            return None
+        with self.idle_turn(stop) as cancel:
+            if cancel is None:
+                return None
+            try:
+                return read(prompt, cancel, route, max_new)
+            except (ValueError, EngineError, EngineDied) as e:
+                print(f"[server] expert index: the engine did not read: {e}", flush=True)
+                return None
+
+    def index_prompt(self, rel: str, text: str, limit: int) -> PromptText:
+        """A project file as the indexer reads it: a user message with its path and its text, cut at `limit` tokens."""
+        ids = self.tok.encode(text)
+        if len(ids) > limit:
+            text = self.tok.decode(ids[:limit])
+        messages = [{"role": "user", "content": f"`{rel}`:\n\n```\n{text}\n```"}]
+        rendered, plain = self.render_text(messages, None, self.thinking_kwargs({}))
+        return PromptText(self.tok, rendered, plain)
 
     def encode_prompt(self, messages, tools, kwargs, videos=None) -> list[int]:
         """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
@@ -1688,6 +1777,11 @@ class Service:
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
         wait_key = object()                             # this request's entry in self.waiting
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
+        # the expert index, solo engines: the request reports its routing to learn from (its project and paths)
+        ticket = self.index.ticket(getattr(self.request_ctx, "index", None)) \
+            if self.index is not None and not par else None
+        if ticket is not None:
+            sampling = {**(sampling or {}), ROUTE_KEY: ticket["name"]}
         with self.status_lock:
             self.status["queued"] += 1
             if not par:
@@ -1896,6 +1990,9 @@ class Service:
                                 evs = cut(parser.feed(piece))
                                 if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                     answered = True
+                                if ticket is not None:
+                                    ticket["calls"] += [ev.call.arguments for ev in evs
+                                                        if ev.kind == "tool_call" and ev.call is not None]
                                 if lp_channels is not None:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
                                     for item in lp_channels.token(lp, state0, parser.state, evs):
@@ -1981,6 +2078,8 @@ class Service:
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
                                     raise
+                        if ticket is not None:
+                            self.index.took(ticket)     # this pass's routing (its route file)
                         run_last = getattr(self.engine, "last", None)
                         with self.status_lock:
                             st["run_windows"] = st["run_tokens"] = 0
@@ -2190,6 +2289,8 @@ class Service:
                                 "drafts_accepted": last.get("drafts_accepted"),
                                 "ttft_s": round(ttft, 2) if ttft is not None else None,
                                 "draft_len": round(dl, 2) if dl is not None else None})
+                            if self.index is not None:   # the placement made since the last request, if any
+                                self.history[-1]["placement"] = self.index.take_last()
                             self._note_best(self.history[-1])
                             fresh = getattr(self.engine, "last", None)
                             if fresh is not None and fresh is not before:      # a DONE line arrived for this request
@@ -2220,7 +2321,13 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
+            if ticket is not None and finish in ("error", "disconnect"):
+                self.index.took(ticket)                 # removes a route file a failed pass left; nothing is learned
+                ticket = None
         last_evs = cut(parser.finish())
+        if ticket is not None:
+            ticket["calls"] += [ev.call.arguments for ev in last_evs if ev.kind == "tool_call" and ev.call is not None]
+            self.index.finished(ticket)
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"
         if lp_channels is not None:
