@@ -113,7 +113,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `expert-profile` | engine | file | `data/profiles/<arch>-<layers>x<experts>.prof` | Which experts start in VRAM. |
 | `expert-profile-save` | engine | file | off | Flash-Next only. Save the learned placement on exit and periodically; a start places from it. Needs the adaptive tier. |
 | `expert-profile-save-every` | engine | minutes | 10 (`0` = on exit only) | Flash-Next only. Save period. |
-| `expert-index` | engine | directory | off | Flash-Next only. A request's routing on request, and placement from a given vector while idle (`PLACE`). Needs the adaptive tier on the main card. [expert index](expert-index.md) |
+| `expert-index` | engine | switch or directory | off | Flash-Next only. Learn each project's experts from its requests (`x-basalt-project` header) and place them in VRAM while idle, before a session or draft from that project needs them. `true` keeps the indexes in the model cache folder. Needs a solo engine and the adaptive tier on the main card. [expert index](expert-index.md) |
 | `resident-cpu-experts` | engine | switch | off (implied by `resident-experts`) | Flash-Next only. With `mmap-experts`: keep RAM-resident experts in ordinary RAM. |
 | `vram-elastic` | engine | switch | off | Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram)). |
 | `vram-segment-mib` | engine | MiB, at least 64 | 512 | Flash-Next only. Segment size for `vram-elastic`. |

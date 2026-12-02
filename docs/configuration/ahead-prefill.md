@@ -46,4 +46,8 @@ curl -s localhost:8080/v1/ahead/prefill -H 'Content-Type: application/json' -H '
   -d '{"model": "basalt", "messages": [{"role": "user", "content": "How do I count the li"}]}'
 ```
 
+With the [expert index](expert-index.md) on, a draft that carries the project header (`x-basalt-project`) from a
+project the engine is not working on also places that project's experts after its read, in the same turn; the reply
+then has `"placement"`.
+
 `/props` lists `"ahead_prefill"` in `basalt.capabilities` ([detecting Basalt](sampling.md#detecting-basalt)).

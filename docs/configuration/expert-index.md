@@ -1,18 +1,109 @@
 # Expert index
 
-Flash-Next only, off by default. `expert-index DIR` gives the engine two primitives an index of routing vectors can be built on. The
-index itself (what is stored, how a vector is looked up) is not part of the engine.
+Flash-Next only, off by default. The VRAM tier holds part of the experts; the [adaptive tier](adaptive.md) learns which
+ones a conversation routes to, but only as it decodes. The expert index remembers what each project's requests routed
+to and moves those experts into VRAM while the engine is idle, before the request that needs them: when a session opens
+in a project or a draft comes from one the engine was not working on.
 
-- **Report.** A request with `route=NAME` writes the experts it routed to `DIR/NAME.route`, the prompt and the decode apart. A read
-  (`GEN 0`) reports too.
-- **Place.** `PLACE NAME` moves the experts `DIR/NAME.want` asks for into the VRAM tier while the engine is idle, in steps that the
-  next request or a `STOP` interrupts.
+- **Server:** `"expert-index": true` in a Flash-Next model entry (or `--expert-index` on the command line). The engine
+  then gets `--expert-index <model cache folder>/expert-index`; a directory instead of `true` names another folder.
+  Indexes live under its `projects/` folder, one per project root, so nothing is written into a project.
+- **Client:** the header `x-basalt-project: /abs/path/to/project` (or a body field `"project"`) on chat completions,
+  messages, responses and [`/v1/ahead/prefill`](ahead-prefill.md) requests, beside the
+  [session header](../running.md#session-affinity). The folder may be the root or any folder inside it.
+- **Engine needs:** a solo engine (no `parallel`), the adaptive tier on the main card (`adapt-every` and `adapt-swaps`
+  above 0, an expert tier that does not hold every expert, no `gpu-mode split`, at most one non-exclusive peer card) and
+  the prompt cache (`prompt-cache` above 0) for the indexer.
 
-The flag needs the adaptive tier on the main card: `adapt-every` and `adapt-swaps` above 0, an expert tier that does not hold every
-expert, no `gpu-mode split`, and at most one peer card that is not `peer-exclusive`. Otherwise the start is refused. Without the flag
-`route=`, `keep=` and `PLACE` are refused, and greedy output is the same as without this feature.
+Without the key nothing changes: no request carries a routing report, nothing is placed, and greedy output is the same
+as without this feature.
 
-## Request keys
+## What it does
+
+| When | What is placed |
+| --- | --- |
+| `POST /v1/project/open` | The project's vector, at once. |
+| A draft (`/v1/ahead/prefill`) from a project the engine is not working on | The project's vector, after the draft is read, in the same turn. |
+| A request in a project | Nothing; its decode routing is learned once it ends. |
+
+A placement moves each layer's 64 most wanted experts that are not in VRAM yet, into the slots of resident experts the
+live conversation is not routing to. It runs between requests in steps of `adapt-swaps` experts; a request, a draft
+or another model's turn that arrives meanwhile stops it after the step in flight, and the tier is whole after every
+step. The adaptive tier carries on from there.
+
+**The project's vector** is a moving average of the decode routing of its requests (each new one weighs 0.2), once one
+request with at least 16 generated rows has ended in it. Before that it is the mean of what reading its files routed
+to (the indexer, below). Requests that ran beside batch slots, `keep=0` reads and requests in no project teach nothing.
+
+**Files.** Each request also teaches the files it names: a path in the last user text or in the arguments of the tool
+calls of the last three assistant turns that is a file the index holds, exists under the root, or is a file name only one
+indexed file has (a `README.md` in several folders names nothing). A folder's vector is the mean of its files', the
+root's (before learning) the mean of all. The lookup places the project's vector only: a file's read vector predicts the
+routing of work on that file no better than the stock profile does, while the decode routing of a project's other
+requests predicts it about twice as well, so per-file entries are kept for the record but not placed.
+
+## Endpoints
+
+| Route | Body or query | Reply |
+| --- | --- | --- |
+| `POST /v1/project/open` | `{"path"}` | `{"object": "project", "root", "indexed_files", "status", ...}` |
+| `POST /v1/project/index` | `{"path", "max_files"?, "gen"?}` | `202` with the run's status |
+| `GET /v1/project/index` | `?path=` | the run's status, `"state": "idle"` when none ran |
+| `DELETE /v1/project/index` | `?path=` | the stopped run's status |
+
+`status` of a placement: `placed` (with `moved`, `kept`, `wanted`, `ms`), `stopped` (a request came first), `kept` (the
+engine holds this placement already), `skipped` (the engine is busy, asleep, another model's or not idle) or `no_index`
+(nothing learned or read for the project yet). A draft's reply carries the same under `"placement"` when it placed.
+`400` for a path that is not an existing directory, or when the index is off.
+
+## The indexer
+
+```sh
+python -m serve.index /abs/path/to/project --url http://127.0.0.1:8080
+```
+
+Starts `POST /v1/project/index` and prints the progress until the run ends; `--stop` (or Ctrl+C) stops it. It reads
+every file of the project once, one engine read each, and records what the read routed to. The list is git's (`git
+ls-files -co --exclude-standard`) in a work tree, else every file outside dot-folders, at most 5000 (`max_files`). It
+never reads `.env*`, `*.pem`, `*.key`, `id_*`, `*secret*`, `*credential*` or anything under `.ssh`, `.aws`, `.gnupg` or
+`.git`, files over 8 MiB, binaries or text that is not UTF-8. A file is read as a user message with its path, cut at
+4096 tokens; `gen` tokens (default 0, at most 256) are generated after it and their routing recorded instead.
+
+A read runs only after a second without a request or draft, and a request stops it at once (the file is read again
+later). The read leaves no conversation (`keep=0`), so the next request mounts its checkpoint and reads only what is
+new. A second run reads only files whose content changed and drops files that are gone. A read costs about what a
+prompt read of that length does.
+
+## Status and metrics
+
+- `/v1/status` has `expert_index`: the counters below, the root the engine last worked on and the latest placement.
+- The request after a placement has `placement` (`root`, `moved`, `ms`, `stopped`, `paths`) in its history entry.
+- `/props` lists `"expert_index"` in `basalt.capabilities` when the engine runs with it.
+- `/metrics` (Prometheus): `basalt_expert_index_placements_total`, `_moved_total`, `_place_seconds_total`,
+  `_stopped_total`, `_learned_total` and the gauge `basalt_expert_index_files`. `hit=` and `tg` in the done lines stay
+  the measure of what a placement bought.
+
+## Index files
+
+`<dir>/projects/<first 16 hex of sha256 of the root>/index.bin`, rewritten whole through a temporary file: `BXIX`,
+uint32 version 1, uint32 length of a JSON head (root, dimensions, each file's hash, size, time, tokens and learned
+count, and where its vectors are), the head, then every vector's pair indexes (uint16, or uint32 when layers x
+experts is over 65536) and then their weights (float16). A vector holds each layer's 64 largest shares, about 12 KiB
+for Flash-Next, so two per file and 5000 files stay under 120 MiB. `meta.json` beside it repeats the root and the
+counts. Learning writes at most every 30 s; an indexer run writes when it ends. An index of other dimensions (another
+model's) starts again.
+
+## Engine primitives
+
+`expert-index DIR` gives the engine two primitives the index is built on. The flag needs the adaptive tier on the main
+card as above; otherwise the start is refused. Without it `route=`, `keep=` and `PLACE` are refused.
+
+- **Report.** A request with `route=NAME` writes the experts it routed to `DIR/NAME.route`, the prompt and the decode
+  apart. A read (`GEN 0`) reports too.
+- **Place.** `PLACE NAME` moves the experts `DIR/NAME.want` asks for into the VRAM tier while the engine is idle, in
+  steps that the next request or a `STOP` interrupts.
+
+### Request keys
 
 On `GEN`, `GENT` and their slot forms, between `max_new` and the ids:
 
@@ -26,7 +117,7 @@ generated token, which include the prompt's last rows. The decode part counts ev
 included. A request that resumed from a conversation reports only the rows it read. Flags in the file mark a request that ran
 beside batch slots (its counts include theirs), a `keep=0` request and one a `STOP` ended.
 
-## PLACE
+### PLACE
 
 `PLACE NAME [top=K] [max=N] [step=N]`, between requests. Once the plan is made, a line opens the steps; the reply ends them:
 
@@ -47,7 +138,7 @@ its prompt routes them. Until a request starts, a later `PLACE` plans with the c
 older one's slots, and an expert it sends back to RAM keeps only its own count. `ERR` instead of `PLACE`: a bad name or setting, a missing or malformed want file, a failed copy, or batch
 slots decoding.
 
-## File format
+### File format
 
 `.route` and `.want` share one little-endian layout:
 
@@ -63,9 +154,19 @@ A pair's index is `layer * experts + expert`, in ascending order. A `.route` has
 are each part's routed rows. A `.want` has one part of weights (two are summed). Flags: 1 ran beside batch slots, 2 `keep=0`,
 4 stopped. Files are written to a temporary name and renamed, so a reader never sees half a file.
 
-## From the server
+### From the server
 
 `ProcessEngine.generate` passes `route` (a name) and `keep` (`False` sends `keep=0`) from its sampling dictionary.
 `ProcessEngine.place(want, cancel, top=None, most=None, step=None)` writes the want file, sends `PLACE`, sends `STOP` when `cancel`
-is set (again at `PLACING` if it came first), removes the file and returns the reply's facts as a dictionary. `read_route(path)` and `write_want(path, layers, experts, counts)` in `serve/engine/process.py` read and
+is set (again at `PLACING` if it came first), removes the file and returns the reply's facts as a dictionary.
+`ProcessEngine.index_read(prompt, cancel, route, max_new=0)` reads a text with `keep=0 route=NAME` and generates `max_new`
+tokens. `read_route(path)` and `write_want(path, layers, experts, counts)` in `serve/engine/process.py` read and
 write the format. The `INFO` line says `expert_index=1` when the flag is on.
+
+## Later
+
+- **A peer card for the guesses.** A want is a full weighted vector and a placement already orders it by confidence; a
+  `peer=` key on `PLACE` would send the ranks past the main card's cut to a peer card's tier through its own copies, the
+  main card keeping the confirmed ones.
+- **Nearest files.** A draft read with `route=` yields the draft's prompt routing; the files whose vectors are closest
+  to it (cosine over the sparse vectors) would join the blend beside the named ones.
