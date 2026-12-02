@@ -514,6 +514,9 @@ private:
     size_t spill_to_disk(bool at_exit, size_t limit) override;
     int64_t disk_min_tokens() const override { return 8192; }
     bool probe_adapt(const std::string& cmd, std::string& e);
+    // before a command moves experts between requests: the batch windows' adaptive worker joined, the last commit
+    // landed, every adaptive copy in flight (the peer tier's too) landed; `what` names the command in `e`
+    bool settle_tiers(const char* what, std::string& e);
     int init_prompt();
     int init_verify();
     int init_conversations();

@@ -73,11 +73,7 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
     for (const auto& part : want.parts)
         for (size_t i = 0; i < w.size(); ++i) w[i] += part.count[i];
     stop_req.store(false);   // a STOP that came before the placement was for a request
-    apply_pending(true);
-    if (!xq_drain()) {
-        e = "PLACE: the adaptive pipeline in flight failed";
-        return;
-    }
+    if (!settle_tiers("PLACE", e)) return;
     // the plan sees routing, not what earlier placements left: an older want's experts are victims like any other
     std::vector<float> seen = drive.d.usage;
     std::vector<int64_t> prior_at(seen.size(), -1);   // where a pair's count before any placement is kept

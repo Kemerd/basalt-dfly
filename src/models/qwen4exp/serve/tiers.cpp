@@ -628,6 +628,16 @@ bool QfnRuntime::xq_drain() {
     return true;
 }
 
+bool QfnRuntime::settle_tiers(const char* what, std::string& e) {
+    if (ba_job) { ba_thr.join(); ba_job = false; }   // its post-launch flush shares the xq state with xq_drain
+    if (!ver.wait_commit(e)) return false;
+    apply_pending(true);
+    if (!xq_drain()) { e = std::string(what) + ": an adaptive swap failed"; return false; }
+    // apply_pending(true) may only have issued the peer's pending copies: land them, so peer.has() is exact
+    if (peer.valid()) peer.apply_pending(true);
+    return true;
+}
+
 int QfnRuntime::init_tiers() {
     all_experts_resident = !host_res.empty() &&
         std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
