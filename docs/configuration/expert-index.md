@@ -40,17 +40,22 @@ to (the indexer, below). Requests that ran beside batch slots, `keep=0` reads an
 **Files.** Each request also teaches the files it names: a path in the last user text or in the arguments of the tool
 calls of the last three assistant turns that is a file the index holds, exists under the root, or is a file name only one
 indexed file has (a `README.md` in several folders names nothing). A folder's vector is the mean of its files', the
-root's (before learning) the mean of all. The lookup places the project's vector only: a file's read vector predicts the
-routing of work on that file no better than the stock profile does, while the decode routing of a project's other
-requests predicts it about twice as well, so per-file entries are kept for the record but not placed.
+root's (before learning) the mean of all. The lookup places the project's vector only, and per-file entries are kept for
+the record. Over 56 files of 7 projects (one decode of one ask per file), the top 32 experts per layer of a file's read
+vector held 23% of that file's decode routing and the stock profile's 21%; the mean decode of 7 other files of the same
+project held 42%, of 7 files of other projects 30%. Part of that lead is that it is a decode of the same ask, part that
+it is the project.
 
 **Measured** (Flash-Next, RTX 5090 at 575 W, a C++ project and a prose project alternating, one request per switch, each
-after a two-second draft; 18 requests per arm): placing the project's vector raised the first request's expert hit rate
-from 0.889 to 0.904 and its decode from 181 to 197 tok/s (prose 183 to 209, code 179 to 187), TTFT 28 ms lower, for
-a placement of about 1250 experts in 200 ms hidden in the draft's pause. Blending the named file's vectors in matched
-it on prose (214 tok/s) but cost code 8 tok/s against no placement. A session-open announce three seconds ahead gave
-the same gain (175 to 196 tok/s). Prose gets the whole hit-rate gain a pinned ideal placement gives; code has little to
-gain.
+after a two-second draft: 4 prose and 5 code requests, each run twice, greedy, against no placement at the same
+position). Placing the project's vector raised prose in every pair: hit rate 0.903 to 0.928, decode 183 to 209 tok/s
+(+20 to +37 per request). Code moved from 179 to 187 tok/s on average, but per request from -15 to +23 tok/s (hit rate
+-0.004 to +0.019, acceptance 0.734 to 0.751): at this size not told apart from noise. A placement moved about 1250
+experts in 200 ms, hidden in the draft's pause. Blending the named file's vectors in matched it on prose (214 tok/s)
+and cost code 8 tok/s against no placement. A session-open announce three seconds ahead gave about the same (prose 179
+to 211, code 171 to 184 tok/s). The project's vector there was learned from the run's earlier requests, which used the
+same ask as the one measured. Placing each request's own recorded routing instead (top 64 a layer, 9 requests) took
+prose from 0.908 to 0.933 and code from 0.870 to 0.871: code has little to gain from any placement of this size.
 
 ## Endpoints
 
