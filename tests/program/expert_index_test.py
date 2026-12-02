@@ -8,8 +8,10 @@
 read and the first window), the decode's every verify-window row after it, each layer the router's picks per row. A read
 (GEN 0) has no decode part. `keep=0` leaves no conversation behind. `PLACE NAME` moves DIR/NAME.want's experts into the
 VRAM tier: a second PLACE of the same want finds them resident, and a waiting line or a STOP (once PLACING opened the
-steps) ends a placement between its steps, the request after it running as usual. Without the flag the keys and PLACE are refused; with it, an engine
-without the adaptive tier does not start. Synthetic in-vocabulary ids. Requires a GPU; no HTTP server is involved.
+steps) ends a placement between its steps, the request after it running as usual; after a placement a STOP or a request
+ended, the experts it reported resident and moved are exactly the ones the same want finds resident. A keep=0 request
+moves no expert, and with a conversation cache a keep=0 read leaves the conversation the engine held to its next turn. Without the flag the keys and PLACE are refused; with it, an engine without the adaptive
+tier does not start. Synthetic in-vocabulary ids. Requires a GPU; no HTTP server is involved.
 """
 from __future__ import annotations
 
@@ -114,6 +116,16 @@ def place(eng: Engine, cmd: str, then: str | None = None, at_start: bool = False
             return facts
 
 
+def done_after(eng: Engine, what: str) -> None:
+    """Read the GEN 4 sent behind a PLACE to its DONE: it runs as usual."""
+    while True:
+        f = eng.read().split()
+        if f and f[0] == "DONE":
+            expect(int(f[1]) == 4, f"the request after a placement ({what}) generated {f[1]}")
+            return
+        expect(not f or f[0] != "ERR", f"the request after a placement ({what}) failed: {' '.join(f)}")
+
+
 def ids_of(seed: int, n: int) -> list[int]:
     """In-vocabulary ids that route to many experts (no 9: the turn token)."""
     out = []
@@ -148,7 +160,9 @@ def main() -> int:
         index = Path(tmp) / "index"
         base = [args.engine, "--model", args.model, "--serve", "--prompt-cache", "4", "--turn-token", "9",
                 "--max-context", str(ctx)]
-        eng = Engine(base + ["--expert-index", str(index), *extra], Path(tmp) / "index.log")
+        # a conversation cache: a keep=0 read parks the conversation the engine holds, and its next turn restores it
+        eng = Engine(base + ["--expert-index", str(index), "--conversation-cache-mib", "2048", *extra],
+                     Path(tmp) / "index.log")
         try:
             expect(eng.ready, f"the engine with --expert-index did not start (see {tmp}/index.log)")
             expect("expert_index=1" in eng.info, "INFO does not say expert_index=1")
@@ -205,23 +219,54 @@ def main() -> int:
             far = {l * experts + e: 1.0 + (e % 7) for l in range(layers) for e in range(experts // 2, experts)}
             write_want(index / "w2.want", layers, experts, far)
             cut = place(eng, "PLACE w2 top=64 step=1", then=f"GEN 4 temperature=0 {','.join(map(str, p1))}")
-            after = {"tokens": []}
-            while True:
-                f = eng.read().split()
-                if f and f[0] == "DONE":
-                    after["generated"] = int(f[1])
-                    break
-                expect(not f or f[0] != "ERR", f"the request after a placement failed: {' '.join(f)}")
-            expect(after["generated"] == 4, f"the request after a placement generated {after['generated']}")
-            if cut["planned"] > 1:
-                expect(cut["stopped"] == 1 and cut["steps"] < cut["planned"],
-                       f"a waiting request did not end the placement: {cut}")
-            stop = place(eng, "PLACE w2 top=128 step=1", then="STOP", at_start=True)
-            if stop["planned"] > 1:
-                expect(stop["stopped"] == 1 and stop["steps"] < stop["planned"], f"a STOP did not end the placement: {stop}")
-            print(f"expert_index_test: ended by a request {cut}, by a STOP {stop}")
+            done_after(eng, "a waiting request")
+            expect(cut["planned"] > 1 and cut["stopped"] == 1 and cut["steps"] < cut["planned"],
+                   f"a waiting request did not end the placement: {cut}")
+            # a request sent once the steps began: it ends the placement after a step, and the tier is whole (a
+            # keep=0 one, whose decode runs no adaptive round, so the residency stays the placement's)
+            mid = place(eng, "PLACE w2 top=192 step=1", then=f"GEN 4 temperature=0 keep=0 {','.join(map(str, p1))}",
+                        at_start=True)
+            done_after(eng, "a request sent after PLACING")
+            expect(mid["planned"] > 1 and mid["stopped"] == 1 and 1 <= mid["steps"] < mid["planned"],
+                   f"a request sent after PLACING did not end the placement after a step: {mid}")
+            check = place(eng, "PLACE w2 top=192 max=0")
+            expect(check["kept"] == mid["kept"] + mid["moved"],
+                   f"after a placement a request ended, {check['kept']} resident; {mid['kept']} + {mid['moved']} expected")
+            stop = place(eng, "PLACE w2 top=256 step=1", then="STOP", at_start=True)
+            expect(stop["planned"] > 1 and stop["stopped"] == 1 and stop["steps"] < stop["planned"],
+                   f"a STOP did not end the placement: {stop}")
+            check = place(eng, "PLACE w2 top=256 max=0")
+            expect(check["kept"] == stop["kept"] + stop["moved"],
+                   f"after a placement a STOP ended, {check['kept']} resident; {stop['kept']} + {stop['moved']} expected")
+            print(f"expert_index_test: ended by a waiting request {cut}, by a request after PLACING {mid}, "
+                  f"by a STOP {stop}")
             last = gen(eng, 4, p2)
             expect(last["err"] is None and last["generated"] == 4, f"a request after a stopped placement: {last}")
+
+            # a keep=0 request runs no adaptive round: the experts its decode routes, some of them not resident, as a
+            # want find the same residents and plan the same swaps (max=0 moves nothing) before and after a second one
+            z = gen(eng, 32, p3, "route=z keep=0")
+            rz = read_route(index / "z.route")
+            expect(z["err"] is None and rz is not None and rz["parts"][1]["count"], f"the keep=0 decode: {z}")
+            write_want(index / "w3.want", layers, experts, dict(rz["parts"][1]["count"]))
+            before = place(eng, f"PLACE w3 top={experts} max=0")
+            again = gen(eng, 32, p3, "keep=0")
+            after = place(eng, f"PLACE w3 top={experts} max=0")
+            expect(again["err"] is None and before["kept"] < before["wanted"], f"the keep=0 check: {again}, {before}")
+            expect((after["kept"], after["planned"]) == (before["kept"], before["planned"]),
+                   f"a keep=0 request moved experts: {before} then {after}")
+            print(f"expert_index_test: keep=0 left the plan as it was: {after}")
+
+            # a keep=0 read between two turns of a conversation: the next turn resumes all of the first
+            pa, pb = ids_of(4, 500), ids_of(5, 60)
+            t1 = gen(eng, 16, pa)
+            expect(t1["err"] is None and t1["generated"] > 1, f"the conversation's first turn: {t1}")
+            read = gen(eng, 0, p2, "keep=0")
+            expect(read["err"] is None, f"the keep=0 read: {read}")
+            t2 = gen(eng, 4, pa + t1["tokens"] + pb)
+            held = len(pa) + len(t1["tokens"]) - 1
+            expect(t2["err"] is None and t2["resume"] == held,
+                   f"after a keep=0 read the next turn resumed {t2['resume']} of the {held} tokens held")
         finally:
             eng.stop()
 
