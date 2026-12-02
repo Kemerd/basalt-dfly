@@ -278,6 +278,55 @@ class Store(unittest.TestCase):
         p.fit(3, 8)                                   # another model's dimensions
         self.assertEqual((p.files, p.layers), ({}, 3))
 
+    def test_a_broken_index_falls_back_to_the_one_before(self):
+        p = ProjectIndex(self.dir / "p", "/r")
+        p.fit(2, 8)
+        p.set_read("a", {"sha256": "x"}, shares(2, 8, {1: 1.0}))
+        p.save()
+        p.set_read("b", {"sha256": "y"}, shares(2, 8, {2: 1.0}))
+        p.save()                                      # index.bin holds a and b, index.bin.bak a
+        (self.dir / "p" / "index.bin").write_bytes(b"BXIX")
+        self.assertEqual(sorted(ProjectIndex.load(self.dir / "p", "/r").files), ["a"])
+        (self.dir / "p" / "index.bin").unlink()      # (a crash between the two renames)
+        self.assertEqual(sorted(ProjectIndex.load(self.dir / "p", "/r").files), ["a"])
+
+    def test_a_file_larger_than_its_head_allows_is_refused_unread(self):
+        p = ProjectIndex(self.dir / "p", "/r")
+        p.fit(2, 8)
+        p.set_read("a", {"sha256": "x"}, shares(2, 8, {1: 1.0}))
+        p.save()
+        path = self.dir / "p" / "index.bin"
+        raw = path.read_bytes()
+        path.write_bytes(raw + b"\0")                 # longer than its head says
+        self.assertEqual(ProjectIndex.load(self.dir / "p", "/r").files, {})
+        path.write_bytes(raw[:4] + struct.pack("<II", 1, 1 << 30) + b"{}")   # a head past the bound: not read
+        self.assertEqual(ProjectIndex.load(self.dir / "p", "/r").files, {})
+
+    def test_saves_from_several_threads_never_tear_the_file(self):
+        p = ProjectIndex(self.dir / "p", "/r")
+        p.fit(48, 512)
+        rng = np.random.default_rng(2)
+        errors = []
+
+        def churn(k):
+            try:
+                for i in range(15):
+                    p.set_read(f"f{k}_{i}", {"sha256": str(i)}, rng.random(48 * 512).astype(np.float32))
+                    p.save()
+            except Exception as e:                    # pragma: no cover - the failure being tested for
+                errors.append(e)
+
+        threads = [threading.Thread(target=churn, args=(k,)) for k in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        p.save()
+        q = ProjectIndex.load(self.dir / "p", "/r")
+        self.assertEqual(len(q.files), 60)
+        self.assertEqual(sorted(x.name for x in (self.dir / "p").iterdir()), ["index.bin", "index.bin.bak", "meta.json"])
+
     def test_aggregates_and_the_lookup_chain(self):
         p = ProjectIndex(self.dir / "p", "/r")
         p.fit(2, 8)

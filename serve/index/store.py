@@ -5,16 +5,19 @@ the TOP experts of each layer. A file may hold two: `read`, what reading it rout
 moving average of what requests that named it routed to while they generated (learning). The project holds a `work`
 vector of its own, learned from every request in it. Nothing of a file's text is kept: paths, hashes and numbers.
 
-On disk (`index.bin`, written to a temporary name and renamed): `BXIX`, uint32 version, uint32 length of a JSON head
+On disk (`index.bin`, written whole to a temporary file synced to disk and renamed, the one before kept as
+`index.bin.bak` and read when index.bin cannot be): `BXIX`, uint32 version, uint32 length of a JSON head
 (root, dimensions, per-file facts and each vector's offset and length), the head, then every vector's pair indexes
 (uint16 when layers x experts fits, else uint32) and then their weights (float16), little-endian. `meta.json` beside
 it repeats the root and the counts, for discovery.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import struct
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -27,6 +30,7 @@ LEARN_RATE = 0.2            # a request's decode routing's weight in a learned v
 MAX_FILES = 5000            # the most files one project's index holds
 BLEND_DECAY = 0.5           # each further named path's weight against the one before it
 ROOT_WEIGHT = 0.25          # the project vector's weight under named paths
+MAX_HEAD = 64 << 20         # the most bytes an index file's JSON head may take
 
 
 def layer_shares(count: dict, layers: int, experts: int) -> np.ndarray | None:
@@ -80,7 +84,7 @@ def norm_key(rel: str) -> str:
 class ProjectIndex:
     """The index of one project root, kept in memory and saved whole. Thread-safe."""
 
-    FILE, META = "index.bin", "meta.json"
+    FILE, BACKUP, META = "index.bin", "index.bin.bak", "meta.json"
 
     def __init__(self, folder: Path, root: str):
         self.folder, self.root = Path(folder), root
@@ -90,6 +94,7 @@ class ProjectIndex:
         self.work: tuple[np.ndarray, np.ndarray] | None = None   # the project's learned vector
         self.learned = 0                                         # requests folded into it
         self.lock = threading.RLock()
+        self._save_lock = threading.Lock()                       # one save at a time: its temporary file and rename
         self.changed = 0                                         # counts changes: a placement's want is stale after one
         self.saved_change = 0
         self._folders: dict[str, np.ndarray | None] = {}         # folder aggregates, dropped on a change
@@ -261,7 +266,12 @@ class ProjectIndex:
     # ---- disk ----
 
     def save(self) -> None:
-        """Write the index whole (temporary file, then rename); nothing when it has not changed."""
+        """Write the index whole (temporary file synced to disk, the last one kept as index.bin.bak, then a rename);
+        nothing when it has not changed. One save of a project at a time."""
+        with self._save_lock:
+            self._save()
+
+    def _save(self) -> None:
         with self.lock:
             if not self.dirty or not self.layers:
                 return
@@ -291,60 +301,101 @@ class ProjectIndex:
         raw = (MAGIC + struct.pack("<II", VERSION, len(blob)) + blob
                + idx.astype("<u2" if width == 2 else "<u4").tobytes() + w.astype("<f2").tobytes())
         self.folder.mkdir(parents=True, exist_ok=True)
-        _replace(self.folder / self.FILE, raw)
+        _replace(self.folder / self.FILE, raw, keep=self.folder / self.BACKUP)
         meta = {"root": self.root, "version": VERSION, "layers": head["layers"], "experts": head["experts"],
-                "files": len(head["files"]), "learned": head["learned"], "entries": at, "bytes": len(raw),
-                "updated": int(time.time())}
+                "files": len(head["files"]), "read": sum(1 for f in head["files"].values() if f["read"] is not None),
+                "learned": head["learned"], "entries": at, "bytes": len(raw), "updated": int(time.time())}
         _replace(self.folder / self.META, json.dumps(meta, indent=1).encode("utf-8"))
         with self.lock:
             self.saved_change = change
 
     @classmethod
     def load(cls, folder: Path, root: str) -> "ProjectIndex":
-        """The index saved in `folder`, or an empty one for `root` when there is none or it cannot be read."""
-        out = cls(folder, root)
-        path = Path(folder) / cls.FILE
+        """The index saved in `folder` (index.bin, else the one before it, index.bin.bak), or an empty one for `root`
+        when there is none or neither can be read."""
+        for name in (cls.FILE, cls.BACKUP):
+            path = Path(folder) / name
+            out = cls(folder, root)
+            try:
+                with open(path, "rb") as f:
+                    out._read(f)
+                return out
+            except OSError:
+                continue
+            except (ValueError, KeyError, TypeError, struct.error, UnicodeDecodeError) as e:
+                print(f"[server] expert index: {path} could not be read ({e})", flush=True)
+        return cls(folder, root)
+
+    def _read(self, f) -> None:
+        """Fill this index from an open index file; ValueError (and the parse errors) for one that is broken or larger
+        than its head's dimensions allow."""
+        raw = f.read(12)
+        if len(raw) < 12 or raw[:4] != MAGIC:
+            raise ValueError("not an index file")
+        version, n_head = struct.unpack_from("<II", raw, 4)
+        if version != VERSION:
+            raise ValueError(f"version {version}")
+        if n_head > MAX_HEAD:
+            raise ValueError(f"a head of {n_head} bytes")
+        blob = f.read(n_head)
+        if len(blob) != n_head:
+            raise ValueError("truncated")
+        head = json.loads(blob.decode("utf-8"))
+        layers, experts, width, entries = (int(head[k]) for k in ("layers", "experts", "width", "entries"))
+        if width not in (2, 4) or not 0 < layers * experts <= 1 << 32 or \
+                not 0 <= entries <= (2 * MAX_FILES + 1) * layers * min(TOP, experts):
+            raise ValueError("dimensions outside the format")
+        body = f.read(entries * (width + 2) + 1)
+        if len(body) != entries * (width + 2):
+            raise ValueError("truncated or longer than its head says")
+        idx = np.frombuffer(body, "<u2" if width == 2 else "<u4", entries, 0).astype(np.uint32)
+        w = np.frombuffer(body, "<f2", entries, entries * width).astype(np.float32)
+        if entries and (int(idx.max()) >= layers * experts or not np.all(np.isfinite(w))):
+            raise ValueError("a pair outside the dimensions")
+
+        def take(span):
+            if span is None:
+                return None
+            a, k = int(span[0]), int(span[1])
+            if a < 0 or k < 0 or a + k > entries:
+                raise ValueError("a vector outside the file")
+            return idx[a:a + k].copy(), w[a:a + k].copy()
+
+        self.layers, self.experts = layers, experts
+        self.learned, self.work = int(head.get("learned") or 0), take(head.get("work"))
+        for rel, e in (head.get("files") or {}).items():
+            self.files[rel] = {"sha256": e.get("sha256"), "size": e.get("size"), "mtime": e.get("mtime"),
+                               "tokens": e.get("tokens"), "learned": int(e.get("learned") or 0),
+                               "read": take(e.get("read")), "work": take(e.get("work"))}
+
+
+def _replace(path: Path, data: bytes, keep: Path | None = None) -> None:
+    """Write `data` over `path` as a whole: a temporary file of its own in the same folder, synced to disk, then
+    renamed over it; `keep` takes the file it replaces first."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if keep is not None and path.exists():
+            os.replace(path, keep)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    _sync_folder(path.parent)
+
+
+def _sync_folder(folder: Path) -> None:
+    """Make a rename in `folder` durable where the system syncs a folder (POSIX); elsewhere the rename is."""
+    flag = getattr(os, "O_DIRECTORY", None)
+    if flag is None:
+        return
+    with contextlib.suppress(OSError):
+        fd = os.open(folder, os.O_RDONLY | flag)
         try:
-            raw = path.read_bytes()
-        except OSError:
-            return out
-        try:
-            if raw[:4] != MAGIC:
-                raise ValueError("not an index file")
-            version, n_head = struct.unpack_from("<II", raw, 4)
-            if version != VERSION:
-                raise ValueError(f"version {version}")
-            head = json.loads(raw[12:12 + n_head].decode("utf-8"))
-            layers, experts, width, entries = (int(head[k]) for k in ("layers", "experts", "width", "entries"))
-            at = 12 + n_head
-            if width not in (2, 4) or len(raw) != at + entries * (width + 2):
-                raise ValueError("truncated")
-            idx = np.frombuffer(raw, "<u2" if width == 2 else "<u4", entries, at).astype(np.uint32)
-            w = np.frombuffer(raw, "<f2", entries, at + entries * width).astype(np.float32)
-            if entries and (int(idx.max()) >= layers * experts or not np.all(np.isfinite(w))):
-                raise ValueError("a pair outside the dimensions")
-
-            def take(span):
-                if span is None:
-                    return None
-                a, k = int(span[0]), int(span[1])
-                if a < 0 or k < 0 or a + k > entries:
-                    raise ValueError("a vector outside the file")
-                return idx[a:a + k].copy(), w[a:a + k].copy()
-
-            out.layers, out.experts = layers, experts
-            out.learned, out.work = int(head.get("learned") or 0), take(head.get("work"))
-            for rel, e in (head.get("files") or {}).items():
-                out.files[rel] = {"sha256": e.get("sha256"), "size": e.get("size"), "mtime": e.get("mtime"),
-                                  "tokens": e.get("tokens"), "learned": int(e.get("learned") or 0),
-                                  "read": take(e.get("read")), "work": take(e.get("work"))}
-        except (ValueError, KeyError, TypeError, struct.error, UnicodeDecodeError) as e:
-            print(f"[server] expert index: {path} could not be read ({e}); starting it again", flush=True)
-            return cls(folder, root)
-        return out
-
-
-def _replace(path: Path, data: bytes) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
