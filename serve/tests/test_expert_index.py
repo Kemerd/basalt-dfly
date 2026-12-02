@@ -627,7 +627,10 @@ class IndexServer(unittest.TestCase):
         self.assertEqual((status, body["status"]), (200, "no_index"))      # nothing learned or read yet
         self.chat("hello")
         self.svc.index.current = None                                       # the engine went to another project
+        # a folder under a project that only learned is a project of its own: nothing to place there yet
         status, body = self.call("POST", "/v1/project/open", {"path": str(self.proj / "src")})
+        self.assertEqual((status, body["status"], body["root"]), (200, "no_index", os.path.realpath(self.proj / "src")))
+        status, body = self.call("POST", "/v1/project/open", {"path": str(self.proj)})
         self.assertEqual((status, body["status"], body["root"]), (200, "placed", os.path.realpath(self.proj)))
         self.assertGreater(body["moved"], 0)
         self.assertEqual(len(self.engine.places), 1)
@@ -666,9 +669,10 @@ class IndexServer(unittest.TestCase):
 
     def test_the_indexer_reads_once_and_then_only_what_changed(self):
         status, body = self.call("POST", "/v1/project/index", {"path": str(self.proj)})
-        self.assertEqual((status, body["status"], body["total"]), (202, "started", 3))     # .env is never read
+        self.assertEqual((status, body["status"]), (202, "started"))        # the files are listed in the run's thread
         s = self.wait_index()
-        self.assertEqual((s["state"], s["done"], s["unchanged"], len(self.engine.index_reads)), ("done", 3, 0, 3))
+        self.assertEqual((s["state"], s["total"], s["done"], s["unchanged"], len(self.engine.index_reads)),
+                         ("done", 3, 3, 0, 3))                              # .env is never read
         self.assertTrue(all(r[1]["keep"] is False for r in self.engine.index_reads))
         p = self.svc.index.project(str(self.proj))
         self.assertEqual(sorted(p.files), ["docs/n.md", "src/a.cpp", "src/b.cpp"])
@@ -682,6 +686,17 @@ class IndexServer(unittest.TestCase):
         self.assertEqual((s["unchanged"], s["removed"], len(self.engine.index_reads)), (1, 1, 4))
         self.assertEqual(self.call("GET", "/v1/project/index?path=" + urllib.parse.quote(str(self.tmp)))[1]["state"],
                          "idle")
+        # an indexed project takes in the folders under it; a folder named for the indexer is indexed itself
+        status, body = self.call("POST", "/v1/project/open", {"path": str(self.proj / "src")})
+        self.assertEqual(body["root"], os.path.realpath(self.proj))
+        status, body = self.call("POST", "/v1/project/index", {"path": str(self.proj / "src")})
+        self.assertEqual(body["root"], os.path.realpath(self.proj / "src"))
+        q = "/v1/project/index?path=" + urllib.parse.quote(str(self.proj / "src"))
+        end = time.monotonic() + 10
+        while self.call("GET", q)[1]["state"] == "reading":
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.02)
+        self.assertEqual(sorted(self.svc.index.project(str(self.proj / "src")).files), ["a.cpp", "b.cpp"])
 
     def test_the_indexer_stops_and_gives_way(self):
         self.engine.read_s = 10.0
@@ -696,6 +711,89 @@ class IndexServer(unittest.TestCase):
         self.assertEqual((status, body["state"]), (200, "stopped"))
         self.assertLess(time.monotonic() - start, 8)
         self.assertEqual(self.svc.index.project(str(self.proj)).files, {})
+
+    def test_a_folder_without_an_index_never_takes_in_the_projects_under_it(self):
+        index = self.svc.index
+        self.chat("in the parent", project=False)
+        self.call("POST", "/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "x"}]},
+                  {"x-basalt-project": str(self.tmp)})                # a request names the parent once
+        self.call("POST", "/v1/project/open", {"path": str(self.tmp)})
+        index.save_all()
+        self.chat("in the project")
+        self.assertEqual(index.project(str(self.proj)).root, os.path.realpath(self.proj))
+        # a status look at a folder makes no index of it
+        status, body = self.call("GET", "/v1/project/index?path=" + urllib.parse.quote(str(self.proj / "docs")))
+        self.assertEqual((status, body["state"], body["files"]), (200, "idle", 0))
+        self.assertNotIn(os.path.normcase(os.path.realpath(self.proj / "docs")).replace("\\", "/"), index.projects)
+
+    def test_the_home_folder_and_file_system_roots_are_no_project(self):
+        index = self.svc.index
+        root = os.path.abspath(os.sep)
+        for folder in (os.path.expanduser("~"), root):
+            self.assertIsNone(index.project(folder))
+            self.assertEqual(self.call("POST", "/v1/project/open", {"path": folder})[0], 400)
+            self.assertEqual(self.call("POST", "/v1/project/index", {"path": folder})[0], 400)
+            self.assertEqual(self.call("GET", "/v1/project/index?path=" + urllib.parse.quote(folder))[0], 400)
+        status, _ = self.call("POST", "/v1/chat/completions",
+                              {"model": "basalt", "messages": [{"role": "user", "content": "hi"}]},
+                              {"x-basalt-project": os.path.expanduser("~")})
+        self.assertEqual(status, 200)
+        self.assertNotIn("route", self.engine.requests[-1][1])          # the request runs, in no project
+
+    def test_the_indexer_needs_the_conversation_cache(self):
+        self.engine.parks_conversations = False
+        status, body = self.call("POST", "/v1/project/index", {"path": str(self.proj)})
+        self.assertEqual(status, 400)
+        self.assertIn("conversation cache", body["error"]["message"])
+        self.assertEqual(self.engine.index_reads, [])
+
+    def test_the_indexer_waits_when_the_engine_cannot_read(self):
+        calls = []
+
+        def refuse(*a, **k):                                 # the engine asleep, or the router's turn refused
+            calls.append(time.monotonic())
+            return None
+
+        with mock.patch.object(self.svc, "index_read", refuse), mock.patch("serve.index.manager.INDEX_IDLE_S", 0.2):
+            self.call("POST", "/v1/project/index", {"path": str(self.proj)})
+            time.sleep(0.9)
+            self.call("DELETE", "/v1/project/index?path=" + urllib.parse.quote(str(self.proj)))
+        self.assertGreater(len(calls), 0)
+        self.assertLessEqual(len(calls), 5)                  # one try per wait, not a busy loop
+
+    def test_a_rerun_drops_excluded_and_unreadable_files(self):
+        self.call("POST", "/v1/project/index", {"path": str(self.proj)})
+        self.wait_index()
+        (self.proj / "src" / "b.cpp").write_bytes(b"\x00binary now")
+        self.call("POST", "/v1/project/index", {"path": str(self.proj)})
+        s = self.wait_index()
+        p = self.svc.index.project(str(self.proj))
+        self.assertEqual((sorted(p.files), s["removed"]), (["docs/n.md", "src/a.cpp"], 1))
+        self.call("POST", "/v1/project/index", {"path": str(self.proj), "max_files": 1})
+        self.wait_index()
+        self.assertEqual(sorted(p.files), ["docs/n.md"])               # past max_files: out too
+
+    def test_projects_and_runs_stay_bounded(self):
+        index = self.svc.index
+        folders = []
+        for i in range(6):
+            f = self.tmp / f"p{i}"
+            (f / "src").mkdir(parents=True)
+            (f / "src" / "m.cpp").write_text(f"int m{i};\n")
+            folders.append(f)
+        with mock.patch("serve.index.manager.MAX_LOADED", 2), mock.patch("serve.index.manager.MAX_SAVED", 3), \
+                mock.patch("serve.index.manager.RUN_KEEP_S", 0.0):
+            for f in folders:
+                self.call("POST", "/v1/project/index", {"path": str(f)})
+                q = "/v1/project/index?path=" + urllib.parse.quote(str(f))
+                end = time.monotonic() + 10
+                while self.call("GET", q)[1]["state"] == "reading":
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(0.02)
+            self.assertEqual(len(index.projects), 2)
+            self.assertLessEqual(len(index.runs), 2)           # finished runs go at the next start
+            saved = list((self.tmp / "idx" / "projects").glob("*/meta.json"))
+            self.assertEqual(len(saved), 3)                    # of 6 indexed: the least recently updated went
 
     def wait_index(self):
         q = "/v1/project/index?path=" + urllib.parse.quote(str(self.proj))

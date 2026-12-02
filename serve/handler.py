@@ -572,16 +572,19 @@ def make_handler(target: Service | Router):
             try:
                 _, index = self._index_of({"model": q["model"][0]} if "model" in q else {})
                 folder = (q.get("path") or [None])[0]
-                project = index.project(folder)
-                if project is None:
-                    raise ValueError("path: an existing directory")
+                path = index.folder(folder)
+                if path is None:
+                    raise ValueError("path: an existing directory that is not a file system root or the home folder")
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
-            run = index.run_of(folder)
+            # a look only: a folder without an index gets none made, and no ancestor takes it in
+            project = index.project(path, create=False)
+            run = index.run_of(path)
             if run is None:
-                self._json(200, {"object": "project.index", "root": project.root, "state": "idle",
-                                 "files": len(project.files), "bytes": project.bytes_on_disk()})
+                self._json(200, {"object": "project.index", "root": project.root if project else path, "state": "idle",
+                                 "files": len(project.files) if project else 0,
+                                 "bytes": project.bytes_on_disk() if project else 0})
                 return
             if stop:
                 run.stop.set()
@@ -732,7 +735,8 @@ def make_handler(target: Service | Router):
                     target, index = self._index_of(req)
                     project = index.project(req.get("path"))
                     if project is None:
-                        raise ValueError("path: an existing directory")
+                        raise ValueError("path: an existing directory that is not a file system root or the home "
+                                         "folder")
                     self.turn = router.join_now(target)       # a draft's turn: never queued, loaded or swapped
                     if self.turn is None:
                         self._json(200, {"object": "project", "root": project.root,

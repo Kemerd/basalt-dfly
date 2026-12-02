@@ -58,7 +58,7 @@ def main(argv=None) -> int:
         if code != 202:
             print(f"error {code}: {out.get('error', {}).get('message', out)}")
             return 1
-        print(f"indexing {out.get('root')}: {out.get('total')} files", flush=True)
+        print(f"indexing {out.get('root')}", flush=True)
         shown = ""
         while True:
             time.sleep(1.0)

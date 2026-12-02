@@ -12,6 +12,7 @@ import hashlib
 import itertools
 import json
 import os
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -28,6 +29,9 @@ SAVE_EVERY_S = 30.0                          # learning writes an index at most 
 INDEX_IDLE_S = 1.0                           # the indexer reads only after this long without a request or draft
 INDEX_MAX_FILES = 5000
 INDEX_READ_TOKENS = 4096                     # the most of a file one index read takes
+MAX_LOADED = 16                              # projects held in memory; the least recently used clean one goes first
+MAX_SAVED = 128                              # project indexes kept on disk; the least recently updated go first
+RUN_KEEP_S = 3600.0                          # how long a finished indexer run's status stays
 
 
 def root_key(root: str) -> str:
@@ -36,6 +40,19 @@ def root_key(root: str) -> str:
 
 def project_dir_name(root: str) -> str:
     return hashlib.sha256(root_key(root).encode("utf-8")).hexdigest()[:16]
+
+
+def project_folder(folder) -> str | None:
+    """`folder` as a project root may be named (the real path of an existing directory), or None: not a directory, a
+    file system or drive root, or the home folder, none of which is one project."""
+    if not isinstance(folder, str) or not folder.strip() or "\0" in folder:
+        return None
+    path = os.path.realpath(os.path.expanduser(folder.strip()))
+    if not os.path.isabs(path) or not os.path.isdir(path) or os.path.dirname(path) == path:
+        return None
+    if root_key(path) == root_key(os.path.expanduser("~")) or not root_key(path):
+        return None
+    return path
 
 
 class ExpertIndex:
@@ -49,8 +66,9 @@ class ExpertIndex:
         self.files_lookup = files_lookup             # named paths' own vectors join a want (else the project's alone)
         self.router = None                           # set by serve(): idle work takes a draft's turn
         self.lock = threading.RLock()
-        self.projects: dict[str, ProjectIndex] = {}  # root key -> its index, once used
-        self.known: dict[str, Path] | None = None    # root key -> index folder, from the saved meta.json files
+        self.projects: dict[str, ProjectIndex] = {}  # root key -> its index, least recently used first
+        # root key -> (index folder, its files were read by the indexer), from the saved meta.json files
+        self.known: dict[str, tuple[Path, bool]] | None = None
         self.runs: dict[str, IndexRun] = {}          # root key -> its latest indexer run
         self.current: str | None = None              # the root the engine last worked or was placed for
         self.placed_key = None                       # what the last finished placement placed; a request clears it
@@ -62,8 +80,10 @@ class ExpertIndex:
 
     # ---- projects ----
 
-    def _scan(self) -> dict[str, Path]:
-        """The roots with a saved index (meta.json), read once."""
+    folder = staticmethod(project_folder)          # a folder as a project root may be named, or None
+
+    def _scan(self) -> dict[str, tuple[Path, bool]]:
+        """The roots with a saved index (meta.json), read once: each one's folder and whether the indexer read it."""
         if self.known is None:
             self.known = {}
             try:
@@ -72,37 +92,57 @@ class ExpertIndex:
                 folders = []
             for f in folders:
                 try:
-                    root = json.loads((f / ProjectIndex.META).read_text(encoding="utf-8"))["root"]
+                    meta = json.loads((f / ProjectIndex.META).read_text(encoding="utf-8"))
+                    root, read = meta["root"], meta.get("read")
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
-                if isinstance(root, str) and root:
-                    self.known[root_key(root)] = f
+                if isinstance(root, str) and root and root_key(root):
+                    self.known[root_key(root)] = (f, isinstance(read, int) and read > 0)
         return self.known
 
-    def project(self, folder) -> ProjectIndex | None:
-        """The project a folder is in: the deepest root with an index that is the folder or holds it, else the folder
-        itself. None for anything but an existing directory."""
-        if not isinstance(folder, str) or not folder.strip() or "\0" in folder:
-            return None
-        path = os.path.realpath(os.path.expanduser(folder.strip()))
-        if not os.path.isabs(path) or not os.path.isdir(path):
+    def project(self, folder, create: bool = True, exact: bool = False) -> ProjectIndex | None:
+        """The project a folder is in: the folder's own index when it has one, else the deepest indexed root that holds
+        it (one the indexer read or is reading), else the folder itself (`create`; else None). `exact`: the folder's
+        own, never an ancestor's. None for a folder project_folder refuses."""
+        path = project_folder(folder)
+        if path is None:
             return None
         key = root_key(path)
         with self.lock:
-            roots = set(self._scan()) | set(self.projects)
-            best = max((r for r in roots if key == r or key.startswith(r + "/")), key=len, default=None)
-            if best is None:
-                best, root = key, path
+            known = self._scan()
+            if key in self.projects or key in known or exact:
+                best = key
             else:
-                root = path if best == key else None
-            if best not in self.projects:
-                where = self._scan().get(best) or self.projects_dir / project_dir_name(root or best)
-                saved = ProjectIndex.load(where, root or best)
-                if root is None:                     # an ancestor's index: its own spelling of the root
-                    root = saved.root
-                saved.root = root
-                self.projects[best] = saved
-            return self.projects[best]
+                indexed = {k for k, (_, read) in known.items() if read} | set(self.runs)
+                best = max((r for r in indexed if r and key.startswith(r + "/")), key=len, default=None)
+                if best is None:
+                    if not create:
+                        return None
+                    best = key
+            if best in self.projects:
+                self.projects[best] = self.projects.pop(best)     # the most recently used, last
+                return self.projects[best]
+            root = path if best == key else None
+            where = known[best][0] if best in known else self.projects_dir / project_dir_name(root or best)
+            saved = ProjectIndex.load(where, root or best)
+            saved.root = root or saved.root                       # an ancestor's index: its own spelling of the root
+            self.projects[best] = saved
+            self._unload(best)
+            return saved
+
+    def _unload(self, keep: str) -> None:
+        """Past MAX_LOADED, drop the least recently used projects with nothing unsaved, no run reading and not the one
+        the engine works on (nor `keep`). Caller holds the lock."""
+        over = len(self.projects) - MAX_LOADED
+        for key in list(self.projects):
+            if over <= 0:
+                break
+            run = self.runs.get(key)
+            if key == keep or self.projects[key].dirty or key == self.current or \
+                    (run is not None and run.state == "reading"):
+                continue
+            del self.projects[key]
+            over -= 1
 
     def context(self, folder, req) -> dict | None:
         """A request's project and paths in play, from the folder it names and its body."""
@@ -145,6 +185,7 @@ class ExpertIndex:
         with self.lock:
             self.current = root_key(project.root)
             self.placed_key = None
+            self.projects.setdefault(self.current, project)   # (one unloaded while the request ran comes back)
         if not ticket["skip"] and ticket["rows"] >= LEARN_MIN_ROWS and ticket.get("dims"):
             dense = layer_shares(ticket["count"], *ticket["dims"])
             if dense is not None:
@@ -179,10 +220,34 @@ class ExpertIndex:
             except OSError as e:
                 print(f"[server] expert index: could not write {p.folder}: {e}", flush=True)
         with self.lock:
-            if self.known is not None:
-                for p in projects:
-                    if p.bytes_on_disk():
-                        self.known[root_key(p.root)] = p.folder
+            known = self._scan()
+            for p in projects:
+                if p.bytes_on_disk():
+                    known[root_key(p.root)] = (p.folder, p.facts()["read"] > 0)
+            self._prune_saved()
+
+    def _prune_saved(self) -> None:
+        """Past MAX_SAVED saved projects, delete the least recently updated ones that are not loaded and have no run.
+        Caller holds the lock."""
+        known = self._scan()
+        if len(known) <= MAX_SAVED:
+            return
+
+        def updated(item):
+            try:
+                return float(json.loads((item[1][0] / ProjectIndex.META).read_text(encoding="utf-8"))["updated"])
+            except (OSError, ValueError, KeyError, TypeError):
+                return 0.0
+
+        over = len(known) - MAX_SAVED
+        for key, (folder, _) in sorted(known.items(), key=updated):
+            if over <= 0:
+                break
+            if key in self.projects or key in self.runs:
+                continue
+            shutil.rmtree(folder, ignore_errors=True)
+            del known[key]
+            over -= 1
 
     def close(self) -> None:
         """Stop indexer runs and write what changed."""
@@ -268,7 +333,7 @@ class ExpertIndex:
         """POST /v1/project/open: a session opened in `folder`; place its project's experts now (the turn is held)."""
         project = self.project(folder)
         if project is None:
-            raise ValueError("path: an existing directory")
+            raise ValueError("path: an existing directory that is not a file system root or the home folder")
         out = {"object": "project", "root": project.root, "indexed_files": len(project.files)}
         return {**out, **self.place(project, [], stop)}
 
@@ -290,19 +355,27 @@ class ExpertIndex:
     # ---- indexer ----
 
     def start_run(self, folder, max_files=None, gen: int = 0) -> "IndexRun":
-        project = self.project(folder)
+        """Start the indexer on exactly `folder` (its own index, never an ancestor's), or the run already reading it."""
+        project = self.project(folder, exact=True)
         if project is None:
-            raise ValueError("path: an existing directory")
-        if getattr(self.svc.engine, "batch", 0):
+            raise ValueError("path: an existing directory that is not a file system root or the home folder")
+        engine = self.svc.engine
+        if getattr(engine, "batch", 0):
             raise ValueError("the indexer needs a solo engine (no parallel slots)")
-        if getattr(self.svc.engine, "index_read", None) is None:
+        if getattr(engine, "index_read", None) is None:
             raise ValueError("this engine cannot read for the index")
+        if not getattr(engine, "parks_conversations", False):
+            raise ValueError("the indexer needs the conversation cache (conversation-cache-mib or "
+                             "conversation-cache-disk-mib): each of its runs parks the conversation the engine holds")
         if max_files is not None and (isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 1):
             raise ValueError("max_files: a whole number above 0")
         if isinstance(gen, bool) or not isinstance(gen, int) or not 0 <= gen <= 256:
             raise ValueError("gen: a whole number of tokens from 0 to 256")
         key = root_key(project.root)
         with self.lock:
+            now = time.time()
+            for k in [k for k, r in self.runs.items() if r.state != "reading" and now - r.ended > RUN_KEEP_S]:
+                del self.runs[k]
             run = self.runs.get(key)
             if run is not None and run.state == "reading":
                 return run
@@ -311,15 +384,15 @@ class ExpertIndex:
         return run
 
     def run_of(self, folder) -> "IndexRun | None":
-        project = self.project(folder)
+        project = self.project(folder, create=False)
         if project is None:
             return None
         with self.lock:
             return self.runs.get(root_key(project.root))
 
     def read_file(self, project: ProjectIndex, rel: str, text: str, stop: threading.Event, gen: int):
-        """Read one file for the index: (vector or None, tokens read), or None when it must wait (the engine was busy
-        or a request stopped the read)."""
+        """Read one file for the index: (vector or None, tokens read), or None when it must wait (the engine could not
+        read now, or a request stopped the read)."""
         name = f"x{os.getpid()}_{next(self._seq)}"
         with self.idle_turn() as ok:
             res = self.svc.index_read(self.svc.index_prompt(rel, text, INDEX_READ_TOKENS), stop, name, gen) if ok else None
@@ -348,14 +421,13 @@ class IndexRun:
         self.index, self.project, self.max_files, self.gen = index, project, max_files, gen
         self.stop = threading.Event()
         self.state = "reading"
-        self.done = self.total = self.skipped = self.unchanged = self.tokens = self.removed = 0
-        self.started, self.read_s = time.time(), 0.0
-        self.rels = project_files(project.root, max_files)
-        self.total = len(self.rels)
+        self.done = self.skipped = self.unchanged = self.tokens = self.removed = 0
+        self.total: int | None = None                    # the files to read, once listed (in the run's thread)
+        self.started, self.ended, self.read_s = time.time(), 0.0, 0.0
         self.thread = threading.Thread(target=self._run, daemon=True, name="expert-indexer")
 
     def status(self) -> dict:
-        left = self.total - self.done
+        left = (self.total or 0) - self.done
         rate = self.read_s / max(1, self.done - self.unchanged - self.skipped)
         return {"object": "project.index", "root": self.project.root, "state": self.state, "done": self.done,
                 "total": self.total, "skipped": self.skipped, "unchanged": self.unchanged, "removed": self.removed,
@@ -378,17 +450,20 @@ class IndexRun:
     def _run(self) -> None:
         project, root = self.project, self.project.root
         try:
-            rels = self.rels
+            rels = project_files(root, self.max_files, self.stop)
+            if self.stop.is_set():
+                return                                   # (a list cut short drops nothing)
+            self.total = len(rels)
             present = set(rels)
-            # files gone from the project (or now excluded) leave the index
-            self.removed = project.drop([r for r, e in list(project.files.items())
-                                         if r not in present and not os.path.isfile(os.path.join(root, r))])
+            # files gone from the project, now excluded or past max_files leave the index
+            self.removed = project.drop([r for r in list(project.files) if r not in present])
             for rel in rels:
                 if self.stop.is_set():
                     break
                 full = os.path.join(root, rel)
                 text, raw = read_text(full)
-                if text is None:
+                if text is None:                         # now too large, binary or not UTF-8: its old entry goes
+                    self.removed += project.drop([rel])
                     self.skipped += 1
                     self.done += 1
                     continue
@@ -399,10 +474,13 @@ class IndexRun:
                     self.done += 1
                     continue
                 got = None
-                while got is None and self._idle():
+                while self._idle():
                     t = time.monotonic()
                     got = self.index.read_file(project, rel, text, self.stop, self.gen)
                     self.read_s += time.monotonic() - t
+                    if got is not None:
+                        break
+                    self.stop.wait(INDEX_IDLE_S)         # the engine could not read now, or a request stopped it
                 if got is None:
                     break                                # stopped
                 dense, tokens = got
@@ -419,6 +497,7 @@ class IndexRun:
             print(f"[server] expert index: indexing {root} failed: {e}", flush=True)
         finally:
             self.state = "stopped" if self.stop.is_set() else "done"
+            self.ended = time.time()
             self.index.save_all()
             print(f"[server] expert index: {root} {self.state}: {self.done}/{self.total} files, {self.unchanged} "
                   f"unchanged, {self.skipped} skipped, {self.tokens} tokens read in {time.time() - self.started:.1f} s",

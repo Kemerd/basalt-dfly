@@ -10,10 +10,12 @@ in a project or a draft comes from one the engine was not working on.
   Indexes live under its `projects/` folder, one per project root, so nothing is written into a project.
 - **Client:** the header `x-basalt-project: /abs/path/to/project` (or a body field `"project"`) on chat completions,
   messages, responses and [`/v1/ahead/prefill`](ahead-prefill.md) requests, beside the
-  [session header](../running.md#session-affinity). The folder may be the root or any folder inside it.
+  [session header](../running.md#session-affinity). A folder inside a project the indexer has read belongs to that
+  project; any other folder is a project of its own. The home folder and a file system or drive root are no project.
 - **Engine needs:** a solo engine (no `parallel`), the adaptive tier on the main card (`adapt-every` and `adapt-swaps`
-  above 0, an expert tier that does not hold every expert, no `gpu-mode split`, at most one non-exclusive peer card) and
-  the prompt cache (`prompt-cache` above 0) for the indexer.
+  above 0, an expert tier that does not hold every expert, no `gpu-mode split`, at most one non-exclusive peer card);
+  for the indexer also the prompt cache (`prompt-cache` above 0) and a conversation cache (`conversation-cache-mib` or
+  `conversation-cache-disk-mib` above 0).
 
 Without the key nothing changes: no request carries a routing report, nothing is placed, and greedy output is the same
 as without this feature.
@@ -62,7 +64,9 @@ gain.
 `status` of a placement: `placed` (with `moved`, `kept`, `wanted`, `ms`), `stopped` (a request came first), `kept` (the
 engine holds this placement already), `skipped` (the engine is busy, asleep, another model's or not idle) or `no_index`
 (nothing learned or read for the project yet). A draft's reply carries the same under `"placement"` when it placed.
-`400` for a path that is not an existing directory, or when the index is off.
+`400` for a path that is not an existing directory, the home folder or a file system root, or when the index is off;
+`POST /v1/project/index` also without a conversation cache. A run's status has `total` once its files are listed (in
+the run's own thread). `GET` only looks: a folder without an index gets none.
 
 ## The indexer
 
@@ -70,17 +74,20 @@ engine holds this placement already), `skipped` (the engine is busy, asleep, ano
 python -m serve.index /abs/path/to/project --url http://127.0.0.1:8080
 ```
 
-Starts `POST /v1/project/index` and prints the progress until the run ends; `--stop` (or Ctrl+C) stops it. It reads
-every file of the project once, one engine read each, and records what the read routed to. The list is git's (`git
-ls-files -co --exclude-standard`) in a work tree, else every file outside dot-folders, at most 5000 (`max_files`). It
-never reads `.env*`, `*.pem`, `*.key`, `id_*`, `*secret*`, `*credential*` or anything under `.ssh`, `.aws`, `.gnupg` or
-`.git`, files over 8 MiB, binaries or text that is not UTF-8. A file is read as a user message with its path, cut at
-4096 tokens; `gen` tokens (default 0, at most 256) are generated after it and their routing recorded instead.
+Starts `POST /v1/project/index` on exactly that folder and prints the progress until the run ends; `--stop` (or Ctrl+C)
+stops it. It reads every file of the project once, one engine read each, and records what the read routed to. The list
+is git's (`git ls-files -co --exclude-standard`) in a work tree, else every file outside dot-folders, `node_modules`,
+`__pycache__` and `site-packages`, at most 5000 (`max_files`). It never follows a link or junction, never reads a path
+that leads out of the root, `.env*`, `*.pem`, `*.key`, `id_*`, `*secret*`, `*credential*` or anything under `.ssh`,
+`.aws`, `.gnupg` or `.git`, files over 8 MiB, binaries or text that is not UTF-8. A file is read as a user message with
+its path, cut at 4096 tokens; `gen` tokens (default 0, at most 256) are generated after it and their routing recorded
+instead.
 
 A read runs only after a second without a request or draft, and a request stops it at once (the file is read again
-later). The read leaves no conversation (`keep=0`), so the next request mounts its checkpoint and reads only what is
-new. A second run reads only files whose content changed and drops files that are gone. A read costs about what a
-prompt read of that length does.
+later). A read leaves no conversation (`keep=0`) but takes the session: the run's first read parks the conversation
+the engine holds in the conversation cache, and that conversation's next turn restores it from there. A second run
+reads only files whose content changed and drops the entries of files that are gone, now excluded, past `max_files` or
+no longer readable. A read costs about what a prompt read of that length does.
 
 ## Status and metrics
 
@@ -93,13 +100,14 @@ prompt read of that length does.
 
 ## Index files
 
-`<dir>/projects/<first 16 hex of sha256 of the root>/index.bin`, rewritten whole through a temporary file: `BXIX`,
+`<dir>/projects/<first 16 hex of sha256 of the root>/index.bin`, rewritten whole through a temporary file synced to
+disk, the one before kept as `index.bin.bak` (read when `index.bin` cannot be): `BXIX`,
 uint32 version 1, uint32 length of a JSON head (root, dimensions, each file's hash, size, time, tokens and learned
 count, and where its vectors are), the head, then every vector's pair indexes (uint16, or uint32 when layers x
 experts is over 65536) and then their weights (float16). A vector holds each layer's 64 largest shares, about 12 KiB
 for Flash-Next, so two per file and 5000 files stay under 120 MiB. `meta.json` beside it repeats the root and the
 counts. Learning writes at most every 30 s; an indexer run writes when it ends. An index of other dimensions (another
-model's) starts again.
+model's) starts again. At most 16 projects stay in memory and 128 on disk; the least recently updated go first.
 
 ## Engine primitives
 
@@ -166,8 +174,9 @@ are each part's routed rows. A `.want` has one part of weights (two are summed).
 ### From the server
 
 `ProcessEngine.generate` passes `route` (a name) and `keep` (`False` sends `keep=0`) from its sampling dictionary.
-`ProcessEngine.place(want, cancel, top=None, most=None, step=None)` writes the want file, sends `PLACE`, sends `STOP` when `cancel`
-is set (again at `PLACING` if it came first), removes the file and returns the reply's facts as a dictionary.
+`ProcessEngine.place(want, cancel, top=None, most=None, step=None)` writes the want file, sends `PLACE`, sends `STOP` when
+`stop_place()` is called (a request's `preempt_drafts` does, from the request's own thread) or `cancel` is set (again at
+`PLACING` if it came first), removes the file and returns the reply's facts as a dictionary.
 `ProcessEngine.index_read(prompt, cancel, route, max_new=0)` reads a text with `keep=0 route=NAME` and generates `max_new`
 tokens. `read_route(path)` and `write_want(path, layers, experts, counts)` in `serve/engine/process.py` read and
 write the format. The `INFO` line says `expert_index=1` when the flag is on.

@@ -49,6 +49,7 @@ class MockEngine:
         self.places: list[dict] = []                    # each place() call's want, in order
         self.place_s = 0.0
         self.index_reads: list[tuple[str, dict]] = []   # each index_read()'s text and keys, in order
+        self.parks_conversations = True                 # ProcessEngine's: a conversation cache keeps the live one
 
     def queue_depth(self) -> int:
         with self.cv:

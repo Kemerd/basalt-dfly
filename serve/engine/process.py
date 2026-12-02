@@ -395,7 +395,8 @@ class ProcessEngine:
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
         self.model_path = flag_value(args, "--model") or ""
         self.index_dir = flag_value(args, "--expert-index")   # where route= and PLACE's files are; None: no index
-        self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
+        self.disk_cache = (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0"
+        self.quit_s = QUIT_DISK_S if self.disk_cache else QUIT_S
         self.log_path = log
         if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
             self.slot_cv = threading.Condition()
@@ -2101,6 +2102,13 @@ class ProcessEngine:
             self.ctl.release()
             with self.slot_cv:
                 self.slot_cv.notify_all()
+
+    @property
+    def parks_conversations(self) -> bool:
+        """A request that reads another prompt parks the conversation the engine holds (a conversation cache in RAM
+        or on disk) instead of dropping it."""
+        ram = self.info.get("conversation_cache_mib")
+        return self.disk_cache or (isinstance(ram, int) and ram > 0)
 
     def index_read(self, prompt: PromptText, cancel, route: str, max_new: int = 0) -> dict | None:
         """The expert index's read of a text: `GENT max_new keep=0 route=NAME`, which leaves no conversation and
