@@ -29,8 +29,8 @@ left to read.
 - **Real requests win.** A raw completion (`/v1/completions`, the KoboldCpp generate routes), an image or video
   encode, and a chat, messages or responses request that does not extend its session's reading draft stop every draft
   but a read a request has taken over (below), then take their turn as usual. So do `POST /sleep` and an unload
-  (`POST /unload`, `/v1/unload`). A client that hangs up stops its own draft. A read stops when the engine ends the
-  prefill chunk it is on, so a long prompt read in one chunk can take that chunk's read time to stop.
+  (`POST /unload`, `/v1/unload`). A client that hangs up stops its own draft. A read stops at the next
+  layer of the prefill chunk it is on: the chunk is dropped, and the conversation is as its last checkpoint left it.
 - **The request that sends a draft follows it.** A chat, messages or responses request whose prompt extends the draft
   its own session is reading lets that read end, up to 30 s and the chunk then in flight, and then reads only what is
   left, since stopping it would only make the request read the same tokens again. From then on the read is that

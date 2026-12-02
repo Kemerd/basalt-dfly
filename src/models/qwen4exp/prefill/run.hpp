@@ -75,6 +75,7 @@ struct Prefill::Run::Chunk {
     struct Experts;
     Chunk(Run& run, int64_t c0) : run(run), c0(c0), T(run.chunk_len(c0)), p0(run.pos0 + c0) {}
     bool execute();
+    bool abandon();
     bool inputs();
     bool ple_land();
     bool ple_layer(int64_t l);

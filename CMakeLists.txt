@@ -1234,6 +1234,14 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(prompt_read_test PROPERTIES TIMEOUT 900)
 endif()
 
+# a STOP inside a prompt chunk ends the read there and leaves the conversation as it was (same model variable as above)
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME prompt_stop_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/prompt_stop_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(prompt_stop_test PROPERTIES TIMEOUT 600)
+endif()
+
 # a draft's checkpoint never takes a turn boundary's place in the chain (same model variable as above)
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME draft_checkpoint_test

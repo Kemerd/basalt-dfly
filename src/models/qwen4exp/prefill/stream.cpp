@@ -93,6 +93,7 @@ bool Prefill::Run::Chunk::start_stream() {
             const core::OnDevice od(m.device);
             PinnedCopyDecision pinned_copy;
             for (size_t idx = 0; idx < seq.size(); ++idx) {
+                if (a_stop.load(std::memory_order_acquire)) return;
                 while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
                     if (a_stop.load(std::memory_order_acquire)) return;
                     std::this_thread::yield();

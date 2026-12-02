@@ -69,9 +69,21 @@ bool Prefill::Run::Chunk::execute() {
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     for (int64_t l = LB; l < LE; ++l) {
+        if (owner.should_stop && owner.should_stop()) return abandon();
         if (!layer(l)) return false;
     }
     return true;
+}
+
+// A stop inside a chunk. The chunk's rows are in no state a later read can continue from, so nothing of it is
+// reported (no on_chunk): the caller treats it as a stop before the chunk and rewinds to a checkpoint. The stream's
+// thread ends and both streams drain here, so nothing of the chunk still runs when the next request starts.
+bool Prefill::Run::Chunk::abandon() {
+    a_stop.store(true, std::memory_order_release);
+    if (issuer.joinable()) issuer.join();
+    const bool drained = cudaStreamSynchronize(m.cs) == cudaSuccess && cudaStreamSynchronize(m.copy) == cudaSuccess;
+    err = drained ? "cancelled" : std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+    return false;
 }
 
 }  // namespace basalt::prefill
