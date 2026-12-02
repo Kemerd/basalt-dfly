@@ -42,6 +42,14 @@ root's (before learning) the mean of all. The lookup places the project's vector
 routing of work on that file no better than the stock profile does, while the decode routing of a project's other
 requests predicts it about twice as well, so per-file entries are kept for the record but not placed.
 
+**Measured** (Flash-Next, RTX 5090 at 575 W, a C++ project and a prose project alternating, one request per switch, each
+after a two-second draft; 18 requests per arm): placing the project's vector raised the first request's expert hit rate
+from 0.889 to 0.904 and its decode from 181 to 197 tok/s (prose 183 to 209, code 179 to 187), TTFT 28 ms lower, for
+a placement of about 1250 experts in 200 ms hidden in the draft's pause. Blending the named file's vectors in matched
+it on prose (214 tok/s) but cost code 8 tok/s against no placement. A session-open announce three seconds ahead gave
+the same gain (175 to 196 tok/s). Prose gets the whole hit-rate gain a pinned ideal placement gives; code has little to
+gain.
+
 ## Endpoints
 
 | Route | Body or query | Reply |
