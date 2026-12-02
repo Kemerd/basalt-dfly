@@ -402,6 +402,34 @@ class Paths(unittest.TestCase):
                          [("file", "new/thing.py")])
         self.assertEqual(self.found({"messages": [{"role": "user", "content": "edit ../thing.py"}]}), [])
 
+    def test_words_with_trailing_punctuation_are_plain_words(self):
+        (self.root / "docs").mkdir(exist_ok=True)
+        for name in ("LICENSE", "Makefile"):
+            (self.root / name).write_text("x\n")
+        self.p.set_read("Makefile", {"sha256": "m"}, shares(2, 8, {1: 1.0}))
+        req = {"messages": [{"role": "user", "content": "Update the docs. See LICENSE. Then Makefile: done."}]}
+        self.assertEqual(self.found(req), [])
+        self.assertEqual(self.found({"messages": [{"role": "user", "content": "see docs/ and ./Makefile"}]}),
+                         [("dir", "docs"), ("file", "Makefile")])
+
+    def test_responses_tool_calls_count_by_turn(self):
+        def call(path):
+            return {"type": "function_call", "name": "read", "arguments": json.dumps({"path": path})}
+
+        def out():
+            return {"type": "function_call_output", "output": "ok"}
+
+        items = [{"role": "user", "content": "go"}]
+        for path in ("src/glob.cpp", "include/tw/glob.hpp", "docs/README.md", "tests/README.md"):
+            items += [call(path), out()]
+        found = self.found({"input": items})
+        self.assertEqual(found, [("file", "tests/README.md"), ("file", "docs/README.md"),
+                                 ("file", "include/tw/glob.hpp")])          # the last three turns only
+
+    def test_the_words_of_a_request_are_capped_together(self):
+        texts = ["word " * 3000, "word " * 3000 + " src/glob.cpp"]
+        self.assertEqual(paths_in_play(texts, self.p.names(), str(self.root)), [])
+
     def test_at_most_eight(self):
         many = " ".join(f"f{i}.txt" for i in range(20))
         for i in range(20):

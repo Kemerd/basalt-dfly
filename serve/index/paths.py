@@ -17,7 +17,8 @@ WORD = re.compile(r"[\w.\-/\\:~]+")
 LINE_SUFFIX = re.compile(r"(:\d+)+$")      # file.cpp:12 or file.cpp:12:3
 MAX_PATHS = 8                              # paths in play a request carries
 TOOL_TURNS = 3                             # assistant turns whose tool calls count
-MAX_WORDS = 4000                           # words read from one text
+MAX_WORDS = 4000                           # words read from all the texts of a request
+MAX_DISK_LOOKS = 64                        # words the index does not hold that are looked up on disk
 
 
 def strings(value, out: list[str]) -> None:
@@ -78,7 +79,7 @@ def texts_in_play(req: dict) -> list[str]:
     if not isinstance(items, list):
         return []
     out: list[str] = []
-    user_seen, turns = False, 0
+    user_seen, turns, in_turn = False, 0, False
     for m in reversed(items):
         if not isinstance(m, dict):
             continue
@@ -88,19 +89,24 @@ def texts_in_play(req: dict) -> list[str]:
             if text:
                 out.append(text)
                 user_seen = True
+        # an assistant message, or a run of Responses tool call items (no role) beside it, is one turn
         if role == "assistant" or m.get("type") in ("function_call", "custom_tool_call"):
-            if role == "assistant":
+            if not in_turn:
                 turns += 1
                 if turns > TOOL_TURNS:
                     break
+            in_turn = True
             strings(_calls(m), out)
+        else:
+            in_turn = False
     return out
 
 
 def _relative(word: str, root_key: str) -> str | None:
-    """A word as a path relative to the root (forward slashes), or None when it is absolute outside the root."""
+    """A word as a path relative to the root (forward slashes), or None when it is absolute outside the root or, once
+    its trailing punctuation and line numbers are gone, a plain word: no slash and no dot in its last part."""
     w = LINE_SUFFIX.sub("", word.rstrip(".:,;")).rstrip(".:,;").replace("\\", "/")
-    if not w:
+    if not w or ("/" not in w and "." not in w):
         return None
     if w.startswith("/") or re.match(r"^[A-Za-z]:/", w):
         key = norm_key(w)
@@ -118,14 +124,13 @@ def paths_in_play(texts: list[str], names: dict, root: str, limit: int = MAX_PAT
     root_key = norm_key(os.path.abspath(root)).rstrip("/")
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
+    words = looks = 0
     for text in texts:
-        for i, m in enumerate(WORD.finditer(text)):
-            if i >= MAX_WORDS or len(out) >= limit:
+        for m in WORD.finditer(text):
+            words += 1
+            if words > MAX_WORDS or len(out) >= limit:
                 break
-            word = m.group(0)
-            if "/" not in word and "\\" not in word and "." not in word:
-                continue                                 # a plain word names no path
-            rel = _relative(word, root_key)
+            rel = _relative(m.group(0), root_key)
             if rel is None:
                 continue
             key = norm_key(rel)
@@ -138,7 +143,8 @@ def paths_in_play(texts: list[str], names: dict, root: str, limit: int = MAX_PAT
                 found = ("dir", names["dirs"][key])
             elif "/" not in key and len(names["base"].get(key, ())) == 1:
                 found = ("file", names["base"][key][0])
-            elif ".." not in key.split("/"):
+            elif ".." not in key.split("/") and looks < MAX_DISK_LOOKS:
+                looks += 1
                 full = os.path.join(root, rel)
                 if os.path.isfile(full):
                     found = ("file", rel)
@@ -148,6 +154,6 @@ def paths_in_play(texts: list[str], names: dict, root: str, limit: int = MAX_PAT
                 seen.add(norm_key(found[1]))
                 out.append(found)
             seen.add(key)
-        if len(out) >= limit:
+        if len(out) >= limit or words > MAX_WORDS:
             break
     return out
