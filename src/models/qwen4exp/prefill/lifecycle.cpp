@@ -51,6 +51,9 @@ void Prefill::release() {
         impl_->ple_emb_host[b] = nullptr;
     }
     if (impl_->copy) { cudaStreamDestroy(impl_->copy); impl_->copy = nullptr; }
+    if (impl_->flag) { cudaStreamDestroy(impl_->flag); impl_->flag = nullptr; }
+    if (impl_->sync_ev) { cudaEventDestroy(impl_->sync_ev); impl_->sync_ev = nullptr; }
+    if (impl_->d_stop) { cudaFree(impl_->d_stop); impl_->d_stop = nullptr; }
     if (impl_->grp_host) { cudaFreeHost(impl_->grp_host); impl_->grp_host = impl_->grp_dev = nullptr; }
     if (impl_->cpu_x) { cudaFreeHost(impl_->cpu_x); impl_->cpu_x = nullptr; impl_->cpu_x_n = 0; }
     if (impl_->cpu_rows) { cudaFreeHost(impl_->cpu_rows); impl_->cpu_rows = nullptr; impl_->cpu_rows_n = 0; }
@@ -106,6 +109,16 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.tok_host.resize((size_t) chunk);
     }
     if (cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking) != cudaSuccess) { err = "prefill: copy stream"; return false; }
+    if (m.d_stop == nullptr) {
+        int lo_prio = 0, hi_prio = 0;
+        cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
+        if (cudaMalloc((void**) &m.d_stop, 256) != cudaSuccess || cudaMemset(m.d_stop, 0, 256) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&m.flag, cudaStreamNonBlocking, hi_prio) != cudaSuccess ||
+            cudaEventCreateWithFlags(&m.sync_ev, cudaEventDisableTiming) != cudaSuccess) {
+            err = "prefill: the stop flag";
+            return false;
+        }
+    }
     const size_t T = (size_t) chunk;
     m.T_max = chunk;
     m.borrowed = borrow != nullptr;

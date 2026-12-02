@@ -73,6 +73,9 @@ struct Product {
     const int32_t* ids = nullptr;
     int64_t tokens = 0;
     size_t tail_off = 0;
+    /// A device flag, or null: while it is nonzero the launch's blocks return at once and write nothing (the caller
+    /// has given the product up and only wants its stream empty).
+    const int32_t* stop = nullptr;
     /// A layer's experts in one launch (any n): expert j's blob at base + j * stride (blob[] unused), its GEMM blocks
     /// from blk_off (plan_blocks; the grid covers `blocks`, max_blocks()); output row r goes to dst row dst_ids[r]
     /// (null: r); the SwiGLU, with a softcap > 0, is mmq::swiglu's softcapped form (both 0: the plain tail-scaled SwiGLU).  Its w_cols may end in a half
@@ -112,6 +115,7 @@ struct Group {
     void* a4h = nullptr;                    ///< a run's H planes, token scales, tile table and relative bounds
     float* gsh = nullptr;
     int32_t *toh = nullptr, *rel = nullptr; ///< kMaxExperts + 1 entries each
+    const int32_t* stop = nullptr;          ///< Product::stop of the group's products
 };
 /// Runs consecutive experts [i0, i0 + n) of the group (n >= 1): rows of `bounds_host` rows [i0, i0 + n].
 void run_experts(const Group& g, int i0, int n, void* stream);
@@ -143,6 +147,7 @@ struct Batch {
     void* a4h = nullptr;                    ///< H FP4 planes sized for (T * K, ff, E)
     float* gsh = nullptr;                   ///< H token scales sized for (T * K, E)
     float* dm = nullptr;                    ///< [T * K][H] FP32 down output (absolute rows)
+    const int32_t* stop = nullptr;          ///< Product::stop of the batch's products
 };
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);

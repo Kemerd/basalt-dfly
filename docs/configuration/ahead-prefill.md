@@ -29,8 +29,9 @@ left to read.
 - **Real requests win.** A raw completion (`/v1/completions`, the KoboldCpp generate routes), an image or video
   encode, and a chat, messages or responses request that does not extend its session's reading draft stop every draft
   but a read a request has taken over (below), then take their turn as usual. So do `POST /sleep` and an unload
-  (`POST /unload`, `/v1/unload`). A client that hangs up stops its own draft. A read stops at the next
-  layer of the prefill chunk it is on: the chunk is dropped, and the conversation is as its last checkpoint left it.
+  (`POST /unload`, `/v1/unload`). A client that hangs up stops its own draft. A read stops inside
+  the layer of the prefill chunk it is on, and the expert kernels still queued on the card return as they start: the
+  chunk is dropped, and the conversation is as its last checkpoint left it.
   A read that is stopped, or that no reply follows, answers before the expert slots it borrowed are filled again:
   a request that follows at once reads on in them, and an idle engine fills them. A reply starts while its read's
   borrowed slots are still being filled (one card, adaptive tier): until they are, their experts are computed from

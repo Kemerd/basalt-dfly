@@ -44,7 +44,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
         b.e1 = e;
         if (k > k0) {
             // one copy stream, in order: the batch's last blob covers the others
-            wait_issued(k - 1);
+            if (!wait_issued(k - 1)) return false;
             cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
         }
         if (fused_nat) {

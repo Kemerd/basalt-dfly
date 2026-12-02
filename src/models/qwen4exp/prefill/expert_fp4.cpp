@@ -61,8 +61,10 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.a4h = fp.a4h;
         b.gsh = fp.gsh;
         b.dm = m.Dm;
+        b.stop = m.d_stop;
+        if (stop_now()) return false;
         if (k > k0) {
-            wait_issued(k - 1);
+            if (!wait_issued(k - 1)) return false;
             cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
         }
         fp4::run_batch(b, m.cs);
@@ -93,6 +95,7 @@ void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fg.tail_off = lay.fmt[(size_t) l].bytes - lay.fmt[(size_t) l].tail;
     fg.h = m.H; fg.dm = m.Dm;
     fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
+    fg.stop = m.d_stop;
     fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];

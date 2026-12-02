@@ -379,6 +379,7 @@ struct GemmArgs {
     const int32_t* dst_ids;   // FLAT: output row r to dst row dst_ids[r] (null: r)
     float cg, cu;             // FLAT SWIGLU: the softcaps (each applied when > 0)
     int gelu;                 // FLAT SWIGLU: the tail-scaled GELU gate in place of the SwiGLU
+    const int32_t* stop;      // Product::stop
 };
 
 // The weight row behind B tile row sr of block rb: 128 consecutive rows, or (SWIGLU) the block's 64 gate rows and the
@@ -509,6 +510,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
 // used for both.
 template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
+    if (a.stop != nullptr && *a.stop != 0) return;
     constexpr int TM = TWO ? 2 : 1, NS = stages<TM>();
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
@@ -715,6 +717,7 @@ __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, 
 
 template <bool GATHER, bool SWIGLU>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a) {
+    if (a.stop != nullptr && *a.stop != 0) return;
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
     const int rb = blockIdx.x, y = blockIdx.y;
@@ -896,10 +899,12 @@ struct BatchGemmArgs {
     float* dst;
     int64_t ld_dst;
     size_t tail_off;
+    const int32_t* stop;      // Product::stop
 };
 
 template <bool GATHER, bool SWIGLU>
 __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemmArgs a) {
+    if (a.stop != nullptr && *a.stop != 0) return;
     constexpr int TM = 1, NS = stages<TM>();
     const int b0 = a.blk_off[0], b_end = a.blk_off[a.n];
     const int y = b0 + (int) blockIdx.y;
@@ -1239,6 +1244,7 @@ void run(const Product& p, void* stream) {
         a.a4s = p.ids ? (const uint8_t*) p.a4 + (size_t) p.tokens * (size_t) ((p.two ? 2 : 1) * p.w_cols / 2) : nullptr;
         a.base = p.base; a.stride = p.stride; a.blobs = p.blobs; a.blk_off = p.blk_off; a.n = p.n; a.dst_ids = p.dst_ids;
         a.cg = p.gate_softcap; a.cu = p.up_softcap; a.gelu = p.gelu;
+        a.stop = p.stop;
         const dim3 grid((unsigned) (p.w_rows / kRowsPerBlock), (unsigned) p.blocks, 1);
         if (p.two) {
             if (wide) {
@@ -1264,6 +1270,7 @@ void run(const Product& p, void* stream) {
     a.gs = p.gs; a.bounds = p.bounds; a.tile_off = p.tile_off; a.ids = p.ids; a.dst = p.dst; a.ld_dst = p.ld_dst;
     a.tail_off = p.tail_off;
     a.a4s = p.ids ? (const uint8_t*) p.a4 + (size_t) p.tokens * (size_t) (p.w_cols / 2) : nullptr;
+    a.stop = p.stop;
     const int block_rows = kBlockTiles * kTileTokens;
     const dim3 grid((unsigned) (p.w_rows / kRowsPerBlock), (unsigned) ((p.max_rows + block_rows - 1) / block_rows),
                     (unsigned) p.n);
@@ -1293,6 +1300,7 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
     gu.a4 = g.a4x; gu.gs = g.gsx; gu.ids = g.ids; gu.tokens = g.tokens; gu.bounds = g.bounds_dev + i0;
     gu.swiglu = true; gu.tail_off = g.tail_off;
     gu.dst = g.h - r0 * kFF; gu.ld_dst = kFF; gu.max_rows = maxr;
+    gu.stop = g.stop;
     run(gu, stream);
     rebase(g.bounds_dev + i0, n, g.rel, stream);   // this run's own row bounds
     plan(g.rel, n, g.toh, stream);
@@ -1302,6 +1310,7 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
     dn.w_off = g.down_off; dn.w_rows = kN; dn.w_cols = kFF; dn.n = n;
     dn.a4 = g.a4h; dn.gs = g.gsh; dn.bounds = g.rel; dn.tile_off = g.toh;
     dn.dst = g.dm + r0 * kN; dn.ld_dst = kN; dn.max_rows = maxr;
+    dn.stop = g.stop;
     run(dn, stream);
 }
 
@@ -1335,6 +1344,7 @@ void run_batch(const Batch& b, void* stream) {
     gu.bounds = b.bounds; gu.tile_off = b.tile_off; gu.blk_off = b.blk_off;
     gu.ids = b.ids;
     gu.dst_bf16 = b.h_bf16; gu.ld_dst = kFF; gu.tail_off = b.tail_off;
+    gu.stop = b.stop;
     launch_batch<true, true>(gu, dim3((unsigned) (2 * kFF / kRowsPerBlock), (unsigned) blocks, 1), s);
 
     const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
@@ -1347,6 +1357,7 @@ void run_batch(const Batch& b, void* stream) {
     dn.a4 = (const uint8_t*) b.a4h; dn.gs = b.gsh;
     dn.bounds = b.bounds; dn.tile_off = b.tile_off; dn.blk_off = b.blk_off;
     dn.dst = b.dm; dn.ld_dst = kN;
+    dn.stop = b.stop;
     launch_batch<false, false>(dn, dim3((unsigned) (kN / kRowsPerBlock), (unsigned) blocks, 1), s);
 }
 

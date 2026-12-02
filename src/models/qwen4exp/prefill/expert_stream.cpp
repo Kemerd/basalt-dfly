@@ -136,7 +136,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
             release_to(e);
             if (k < kend && seq[k].e == e) {
                 const int sl = (int) (k % (size_t) m.ring);
-                wait_issued(k);
+                if (!wait_issued(k)) return false;
                 if (!group_gather) {
                     cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
                 }

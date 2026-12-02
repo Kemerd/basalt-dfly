@@ -27,7 +27,9 @@ struct Prefill::Run::Chunk::Experts {
     bool fused();
     bool fp4_fused();
     bool finish();
-    void wait_issued(size_t k) { chunk.wait_issued(k); }
+    bool wait_issued(size_t k) { return chunk.wait_issued(k); }
+    bool wait_gpu() { return chunk.wait_gpu(); }
+    bool stop_now() { return chunk.stop_now(); }
     void give_back(size_t upto) { chunk.give_back(upto); }
     void copy_ahead(int64_t L) { chunk.copy_ahead(L); }
     const uint8_t* remote_blob(int64_t l, int32_t e) { return chunk.remote_blob(l,e); }
@@ -132,7 +134,8 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool compute_mmq(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
     bool walk();
-    void wait_issued(size_t k) { experts.wait_issued(k); }
+    bool wait_issued(size_t k) { return experts.wait_issued(k); }
+    bool wait_gpu() { return experts.wait_gpu(); }
     void give_back(size_t upto) { experts.give_back(upto); }
     const uint8_t* remote_blob(int64_t l, int32_t e) { return experts.remote_blob(l,e); }
     Experts& experts;

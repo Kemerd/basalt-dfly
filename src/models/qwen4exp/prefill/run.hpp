@@ -91,9 +91,21 @@ struct Prefill::Run::Chunk {
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     void copy_ahead(int64_t L);
     // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
-    void wait_issued(size_t k) {
-        while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+    // (false: a stop came first, and the chunk is to be abandoned)
+    bool wait_issued(size_t k) {
+        while (a_issued.load(std::memory_order_acquire) <= k) {
+            if (stop_now()) return false;
+            std::this_thread::yield();
+        }
+        return true;
     }
+    /// Whether the read was told to stop; from then on the layer in hand fails and the chunk is abandoned.
+    bool stop_now() {
+        if (!stop_seen && owner.should_stop && owner.should_stop()) stop_seen = true;
+        return stop_seen;
+    }
+    bool wait_gpu();
+    bool stop_seen = false;
     void give_back(size_t upto) { a_consumed.store(upto, std::memory_order_release); }
     Run& run;
     decltype(Run::m)& m = run.m;

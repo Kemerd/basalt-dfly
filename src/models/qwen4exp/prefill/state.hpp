@@ -34,6 +34,12 @@ struct Prefill::Impl {
     int64_t hist_n = 0, hist_tokens = 0;
     bool hist_on = false;
     cudaStream_t cs = nullptr, copy = nullptr;
+    // A read that is given up raises `d_stop` on `flag`, a stream of its own, so the write passes the work queued
+    // on `cs`: the expert kernels still queued there read it first and return.  `sync_ev`: where a wait for `cs`
+    // that watches for a stop ends.
+    int32_t* d_stop = nullptr;
+    cudaStream_t flag = nullptr;
+    cudaEvent_t sync_ev = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers

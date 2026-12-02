@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/spin_wait.hpp"
 #include <algorithm>
 #include <string>
 
@@ -69,19 +70,40 @@ bool Prefill::Run::Chunk::execute() {
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     for (int64_t l = LB; l < LE; ++l) {
-        if (owner.should_stop && owner.should_stop()) return abandon();
-        if (!layer(l)) return false;
+        if (stop_now()) return abandon();
+        if (!layer(l)) return stop_seen ? abandon() : false;
+    }
+    return true;
+}
+
+// The compute stream is waited for as cudaStreamSynchronize waits, with a look at the stop between two looks at the
+// stream.  False: a stop came first.
+bool Prefill::Run::Chunk::wait_gpu() {
+    if (!owner.should_stop || m.sync_ev == nullptr || cudaEventRecord(m.sync_ev, m.cs) != cudaSuccess) {
+        cudaStreamSynchronize(m.cs);
+        return true;
+    }
+    core::SpinWait spin;
+    while (cudaEventQuery(m.sync_ev) == cudaErrorNotReady) {
+        if (stop_now()) return false;
+        spin();
     }
     return true;
 }
 
 // A stop inside a chunk. The chunk's rows are in no state a later read can continue from, so nothing of it is
 // reported (no on_chunk): the caller treats it as a stop before the chunk and rewinds to a checkpoint. The stream's
-// thread ends and both streams drain here, so nothing of the chunk still runs when the next request starts.
+// thread ends and the streams drain here, so nothing of the chunk still runs when the next request starts; the
+// expert kernels still queued return as they start (the flag), which is what makes the drain short.
 bool Prefill::Run::Chunk::abandon() {
     a_stop.store(true, std::memory_order_release);
+    const bool raised = m.d_stop != nullptr && cudaMemsetAsync(m.d_stop, 1, sizeof(int32_t), m.flag) == cudaSuccess;
     if (issuer.joinable()) issuer.join();
-    const bool drained = cudaStreamSynchronize(m.cs) == cudaSuccess && cudaStreamSynchronize(m.copy) == cudaSuccess;
+    bool drained = cudaStreamSynchronize(m.cs) == cudaSuccess && cudaStreamSynchronize(m.copy) == cudaSuccess &&
+                   (m.cpu_s == nullptr || cudaStreamSynchronize(m.cpu_s) == cudaSuccess);
+    // lowered before the next read's first kernel can be queued
+    if (raised) drained = cudaMemsetAsync(m.d_stop, 0, sizeof(int32_t), m.flag) == cudaSuccess &&
+                          cudaStreamSynchronize(m.flag) == cudaSuccess && drained;
     err = drained ? "cancelled" : std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
     return false;
 }
