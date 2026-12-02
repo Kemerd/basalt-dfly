@@ -29,14 +29,15 @@ between two runs of its own, so no such comparison holds there.
 | A draft (`/v1/ahead/prefill`) from a project the engine is not working on | The project's vector, after the draft is read, in the same turn. |
 | A request in a project | Nothing; its decode routing is learned once it ends. |
 
-A placement moves each layer's 64 most wanted experts that are not in VRAM yet, into the slots of resident experts the
+A placement moves each layer's 128 most wanted experts that are not in VRAM yet, into the slots of resident experts the
 live conversation is not routing to. It runs between requests in steps of `adapt-swaps` experts; a request, a draft
 or another model's turn that arrives meanwhile stops it after the step in flight, and the tier is whole after every
 step. The adaptive tier carries on from there.
 
 **The project's vector** is a moving average of the decode routing of its requests (each new one weighs 0.2), once one
-request with at least 16 generated rows has ended in it. Before that it is the mean of what reading its files routed
-to (the indexer, below). Requests that ran beside batch slots, `keep=0` reads and requests in no project teach nothing.
+request with at least 16 generated rows has ended in it. Before that it is the mean of what reading its files routed to
+(the indexer, below). Requests that ran beside batch slots, `keep=0` reads, `fork` requests (a side request's reply is
+not the project's work) and requests in no project teach nothing.
 
 **Files.** Each request also teaches the files it names: a path in the last user text or in the arguments of the tool
 calls of the last three assistant turns that is a file the index holds, exists under the root, or is a file name only one
@@ -57,6 +58,13 @@ and cost code 8 tok/s against no placement. A session-open announce three second
 to 211, code 171 to 184 tok/s). The project's vector there was learned from the run's earlier requests, which used the
 same ask as the one measured. Placing each request's own recorded routing instead (top 64 a layer, 9 requests) took
 prose from 0.908 to 0.933 and code from 0.870 to 0.871: code has little to gain from any placement of this size.
+
+**Size.** Those runs placed 64 a layer. Over 12 files (256-token greedy replies, 3 runs each, against no placement in
+the same run), placing a request's own routing took code replies from 182 tok/s to 198 at 32 a layer, 195 at 64, 226
+at 128 and 220 at 192 (every VRAM slot), and prose from 153 to 164, 165, 169 and 180. Entries an index can hold, at
+128: what other requests in the project routed to, code 171 to 193 tok/s; the same kind of request on the project's
+other files, 171 to 193 and, for an edit after an edit, 166 to 195 (prose 152 to 155 and 154 to 163).
+At 192 a wrong entry cost more than at 128. Vectors keep and placements ask for 128.
 
 ## Endpoints
 
@@ -110,8 +118,8 @@ no longer readable. A read costs about what a prompt read of that length does.
 disk, the one before kept as `index.bin.bak` (read when `index.bin` cannot be): `BXIX`,
 uint32 version 1, uint32 length of a JSON head (root, dimensions, each file's hash, size, time, tokens and learned
 count, and where its vectors are), the head, then every vector's pair indexes (uint16, or uint32 when layers x
-experts is over 65536) and then their weights (float16). A vector holds each layer's 64 largest shares, about 12 KiB
-for Flash-Next, so two per file and 5000 files stay under 120 MiB. `meta.json` beside it repeats the root and the
+experts is over 65536) and then their weights (float16). A vector holds each layer's 128 largest shares, about 24 KiB
+for Flash-Next, so two per file and 5000 files stay under 240 MiB. `meta.json` beside it repeats the root and the
 counts. Learning writes at most every 30 s; an indexer run writes when it ends. An index of other dimensions (another
 model's) starts again. At most 16 projects stay in memory and 128 on disk; the least recently updated go first.
 

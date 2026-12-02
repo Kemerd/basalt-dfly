@@ -14,7 +14,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
-from serve.engine.process import ROUTE_KEY
+from serve.engine.process import FORK_KEY, ROUTE_KEY
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
@@ -1787,9 +1787,10 @@ class Service:
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
         wait_key = object()                             # this request's entry in self.waiting
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
-        # the expert index, solo engines: the request reports its routing to learn from (its project and paths)
+        # the expert index, solo engines: the request reports its routing to learn from (its project and paths).
+        # A fork is a side request (a prediction, say): what it writes is not the project's work and teaches nothing.
         ticket = self.index.ticket(getattr(self.request_ctx, "index", None)) \
-            if self.index is not None and not par else None
+            if self.index is not None and not par and (sampling or {}).get(FORK_KEY) is not True else None
         if ticket is not None:
             sampling = {**(sampling or {}), ROUTE_KEY: ticket["name"]}
         with self.status_lock:

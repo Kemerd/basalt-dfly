@@ -262,7 +262,7 @@ class Store(unittest.TestCase):
         self.assertEqual(len(q.files["src/a.cpp"]["read"][0]), 48 * TOP)          # the top of each layer
         np.testing.assert_allclose(q.file_vector("src/b.cpp"), p.file_vector("src/b.cpp"), rtol=2e-3, atol=1e-6)
         np.testing.assert_allclose(q.root_vector(), p.root_vector(), rtol=2e-3, atol=1e-6)
-        # four vectors of 48 x 64 pairs at 4 bytes (uint16 pair, float16 weight), plus the head
+        # four vectors of 48 x TOP pairs at 4 bytes (uint16 pair, float16 weight), plus the head
         self.assertLess(q.bytes_on_disk(), 4 * 48 * TOP * 4 + 4096)
         meta = json.loads((self.dir / "p" / "meta.json").read_text())
         self.assertEqual((meta["root"], meta["files"]), ("/work/proj", 2))
@@ -588,9 +588,10 @@ class IndexServer(unittest.TestCase):
             with e:
                 return e.code, json.loads(e.read())
 
-    def chat(self, content, project=True, path="/v1/chat/completions"):
+    def chat(self, content, project=True, path="/v1/chat/completions", **more):
         head = {"x-basalt-project": str(self.proj)} if project else {}
-        return self.call("POST", path, {"model": "basalt", "messages": [{"role": "user", "content": content}]}, head)
+        return self.call("POST", path, {"model": "basalt", "messages": [{"role": "user", "content": content}], **more},
+                         head)
 
     def test_a_request_in_a_project_reports_its_routing_and_teaches_the_index(self):
         status, _ = self.chat("what does src/a.cpp do")
@@ -610,6 +611,14 @@ class IndexServer(unittest.TestCase):
         self.call("POST", "/v1/messages", {"model": "basalt", "max_tokens": 64, "project": str(self.proj),
                                            "messages": [{"role": "user", "content": "the body names it"}]})
         self.assertIn("route", self.engine.requests[-1][1])
+
+    def test_a_fork_teaches_nothing(self):
+        status, _ = self.chat("which files will src/a.cpp need", fork=True)
+        self.assertEqual(status, 200)
+        self.assertNotIn("route", self.engine.requests[-1][1])
+        self.assertEqual(self.svc.index.project(str(self.proj)).learned, 0)
+        self.chat("what does src/a.cpp do", fork=False)
+        self.assertEqual(self.svc.index.project(str(self.proj)).learned, 1)
 
     def test_mixed_and_throwaway_routes_teach_nothing(self):
         index = self.svc.index

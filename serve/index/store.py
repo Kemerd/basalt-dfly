@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 MAGIC, VERSION = b"BXIX", 1
-TOP = 64                    # experts per layer a vector keeps, and a placement asks for
+TOP = 128                   # experts per layer a vector keeps, and a placement asks for
 LEARN_RATE = 0.2            # a request's decode routing's weight in a learned vector
 MAX_FILES = 5000            # the most files one project's index holds
 BLEND_DECAY = 0.5           # each further named path's weight against the one before it
