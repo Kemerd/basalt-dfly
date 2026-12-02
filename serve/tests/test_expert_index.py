@@ -452,6 +452,42 @@ class Walk(unittest.TestCase):
         self.assertEqual([read_text(str(root / r))[0] is not None for r in rels], [False, False, True])
         self.assertEqual(project_files(str(root), 1), ["blob.bin"])
 
+    def test_links_out_of_the_root_are_never_followed(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        root, outside = base / "proj", base / "outside"
+        (root / "src").mkdir(parents=True)
+        (root / "src" / "a.py").write_text("x = 1\n")
+        outside.mkdir()
+        (outside / "private.txt").write_text("not the project's\n")
+        made = 0
+        try:
+            os.symlink(outside / "private.txt", root / "notes.txt")
+            made += 1
+        except (OSError, NotImplementedError):
+            pass                                           # no right to make links here
+        try:
+            import _winapi                                 # a junction, which os.walk enters as a folder
+            _winapi.CreateJunction(str(outside), str(root / "linked"))
+            made += 1
+        except (ImportError, AttributeError, OSError):
+            pass
+        if not made:
+            self.skipTest("neither a symbolic link nor a junction can be made here")
+        self.assertEqual(project_files(str(root), 100), ["src/a.py"])
+
+    def test_the_walk_stops_at_the_limit_and_skips_dependency_folders(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        for rel in ("node_modules/pkg/index.js", "a/1.txt", "a/2.txt", "b/3.txt", "c.txt"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("x\n")
+        self.assertEqual(project_files(str(root), 100), ["c.txt", "a/1.txt", "a/2.txt", "b/3.txt"])
+        self.assertEqual(project_files(str(root), 2), ["c.txt", "a/1.txt"])
+        stop = threading.Event()
+        stop.set()
+        self.assertEqual(project_files(str(root), 100, stop), [])
+
     @unittest.skipIf(shutil.which("git") is None, "git is not installed")
     def test_a_work_tree_lists_what_git_does(self):
         root = Path(tempfile.mkdtemp())
