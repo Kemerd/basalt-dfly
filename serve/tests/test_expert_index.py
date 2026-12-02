@@ -1,6 +1,7 @@
 """The expert index's plumbing (`--expert-index`): the route and keep keys on a GEN line, the route file format (the
 bytes tests/core/route_vector_test.cpp checks the engine writes), ProcessEngine.place against a fake engine (the want
-file it writes, the PLACE line, a cancel that becomes STOP), and the mock engine's counterpart."""
+file it writes, the PLACE line, a cancel that becomes STOP), and the mock engine's counterpart; then the server's index
+over the mock: the store, the paths a request names, a project's files, placement, learning and the indexer."""
 from __future__ import annotations
 
 import json
