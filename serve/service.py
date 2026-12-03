@@ -1354,9 +1354,11 @@ class Service:
             with self.drafts_lock:
                 self.idle_stops.discard(mine)
 
-    def place_experts(self, want: dict, stop, holding: bool = False, top: int | None = None) -> dict | None:
-        """Move `want`'s experts into the VRAM tier while the engine is idle (ProcessEngine.place): its facts, or None
-        when it cannot run now or the engine refused. A real request stops it after the step in flight."""
+    def place_experts(self, want: dict, stop, holding: bool = False, top: int | None = None,
+                      hot: float | None = None) -> dict | None:
+        """Move `want`'s experts into the VRAM tier while the engine is idle (ProcessEngine.place, its `top` and
+        `hot`): its facts, or None when it cannot run now or the engine refused. A real request stops it after the
+        step in flight."""
         place = getattr(self.engine, "place", None)
         if place is None:
             return None
@@ -1364,7 +1366,7 @@ class Service:
             if cancel is None:
                 return None
             try:
-                return place(want, cancel, top=top)
+                return place(want, cancel, top=top, hot=hot)
             except (ValueError, EngineError, EngineDied) as e:
                 print(f"[server] expert index: the engine did not place: {e}", flush=True)
                 return None

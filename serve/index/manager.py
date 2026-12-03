@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import itertools
 import json
+import math
 import os
 import shutil
 import threading
@@ -35,6 +36,7 @@ RUN_KEEP_S = 3600.0                          # how long a finished indexer run's
 SIG_MIN_ROWS = 6                             # rows of a message a signature needs before it is compared
 SIG_SLACK = 16                               # rows a read may take past the message's own tokens: the turn's two ends
 MAX_SESSIONS = 64                            # sessions whose message signature is kept; the oldest goes first
+PLACE_SHARE = (2, 3)                         # the share of a layer's VRAM slots a placement may ask for (a fraction)
 
 
 def root_key(root: str) -> str:
@@ -427,18 +429,45 @@ class ExpertIndex:
         root = project.root_vector()
         return (total if root is None else total + ROOT_WEIGHT * root), used
 
-    def want(self, project: ProjectIndex, paths, sig=None, session=None,
-             typing: bool = False) -> tuple[dict | None, list[str], list[str]]:
+    def slots(self, layers: int) -> int | None:
+        """The VRAM slots the engine has for the experts of all `layers`, or None when it does not say."""
+        info = getattr(getattr(self.svc, "engine", None), "info", None)
+        slots = info.get("expert_slots") if isinstance(info, dict) else None
+        if not isinstance(slots, int) or isinstance(slots, bool) or slots <= 0 or layers <= 0:
+            return None
+        return slots
+
+    def top(self, layers: int) -> int:
+        """Experts per layer a placement asks for: PLACE_SHARE of the VRAM slots a layer has, rounded up, and at most
+        the TOP a vector keeps. A placement of every slot would evict what the adaptive tier holds for the request
+        running now, so the size follows the cards. TOP when the engine does not say how many slots it has."""
+        slots = self.slots(layers)
+        if slots is None:
+            return TOP
+        num, den = PLACE_SHARE
+        return max(1, min(TOP, -(-num * slots // (den * layers))))
+
+    def hot(self, layers: int) -> float | None:
+        """The routing count under which an expert in VRAM gives up its slot to a placement: None, the engine's own
+        bar, on a card that holds a vector's TOP experts of a layer; no bar on a smaller one. There one reply routes
+        to more experts of a layer than the card holds, the adaptive tier turns every slot over while it decodes, and
+        the engine's bar, which spares whatever was routed lately, leaves a placement nothing to take."""
+        slots = self.slots(layers)
+        return math.inf if slots is not None and slots < TOP * layers else None
+
+    def want(self, project: ProjectIndex, paths, sig=None, session=None, typing: bool = False,
+             top: int | None = None) -> tuple[dict | None, list[str], list[str]]:
         """The want file's content (ProcessEngine.place), the paths used and the parts used: under the kinds lookup
         and while a message is written (`typing`), typing_want's for its signature and session (parts, no paths);
-        else for this project and these paths (paths, no parts)."""
+        else for this project and these paths (paths, no parts). It names `top` experts a layer (top()'s when not
+        given)."""
         dense, parts = self.typing_want(project, sig, session) if typing and self.kinds_lookup else (None, [])
         used = []
         if dense is None:
             dense, used = project.want(paths, self.files_lookup)
         if dense is None:
             return None, [], []
-        idx, w = sparse_top(dense, project.layers, project.experts, TOP)
+        idx, w = sparse_top(dense, project.layers, project.experts, self.top(project.layers) if top is None else top)
         if not len(idx):
             return None, [], []
         return {"layers": project.layers, "experts": project.experts,
@@ -449,7 +478,8 @@ class ExpertIndex:
         """Place this project's experts (want()'s, for the same arguments) while the engine is idle: the engine's
         PLACE facts under "status" placed or stopped; "kept" when it holds these experts already; "skipped" when the
         engine is busy or cannot place; "no_index" when the project has nothing to place."""
-        want, used, parts = self.want(project, paths, sig, session, typing)
+        top = self.top(project.layers)
+        want, used, parts = self.want(project, paths, sig, session, typing, top)
         if want is None:
             return {"status": "no_index"}
         named = {"paths": used, **({"parts": parts} if parts else {})}
@@ -457,7 +487,7 @@ class ExpertIndex:
         with self.lock:
             if key == self.placed_key:
                 return {"status": "kept", **named}
-        facts = self.svc.place_experts(want, stop, holding=holding, top=TOP)
+        facts = self.svc.place_experts(want, stop, holding=holding, top=top, hot=self.hot(project.layers))
         if facts is None:
             return {"status": "skipped"}
         out = {"status": "stopped" if facts.get("stopped") else "placed", **named,

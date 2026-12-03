@@ -198,6 +198,8 @@ def main() -> int:
             expect(bad["err"] is not None and "route" in bad["err"], f"a route name with a path was taken: {bad}")
             expect("err" in place(eng, "PLACE none"), "PLACE of a missing want file did not fail")
             expect("err" in place(eng, "PLACE a top=0"), "PLACE top=0 did not fail")
+            expect("err" in place(eng, "PLACE a hot=-1"), "PLACE hot=-1 did not fail")
+            expect("err" in place(eng, "PLACE a hot=nan"), "PLACE hot=nan did not fail")
 
             # PLACE: the recorded routing's experts into the tier; the same want again finds them there
             counts = {}
@@ -213,6 +215,13 @@ def main() -> int:
             expect(second["wanted"] == first["wanted"] and second["kept"] >= first["kept"] + first["moved"],
                    f"PLACE w1 again: {second} after {first}")
             print(f"expert_index_test: PLACE w1 {first}, again {second}")
+            # hot=0 spares every resident expert, so nothing can be planned; hot=inf spares none of those outside the want
+            none = place(eng, "PLACE w1 top=64 hot=0")
+            expect("err" not in none and none["planned"] == 0 and none["moved"] == 0, f"PLACE w1 hot=0: {none}")
+            every = place(eng, "PLACE w1 top=64 hot=inf")
+            expect("err" not in every and every["stopped"] == 0 and every["wanted"] == none["wanted"] and
+                   every["planned"] >= none["planned"], f"PLACE w1 hot=inf: {every} after {none}")
+            print(f"expert_index_test: PLACE w1 top=64 hot=0 {none}, hot=inf {every}")
 
             # a placement in steps of one: a request line ends it, and the request runs; then a STOP ends one
             layers, experts = a["layers"], a["experts"]

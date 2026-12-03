@@ -107,9 +107,10 @@ class MockEngine:
             self.draft_stops += 1
             self._draft_stop.set()
 
-    def place(self, want, cancel, top=None, most=None, step=None):
+    def place(self, want, cancel, top=None, most=None, step=None, hot=None):
         """ProcessEngine.place: `place_s` long, a step every 5 ms, ended by `cancel` between steps."""
         self.places.append(want)
+        self.place_hot = hot                              # the last placement's bar, for tests
         wanted = len({i for p in want.get("parts", [{"count": want.get("count", {})}]) for i in p["count"]})
         start, steps = time.monotonic(), 0
         while time.monotonic() - start < self.place_s:

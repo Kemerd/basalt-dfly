@@ -34,7 +34,7 @@ Protocol (one line each):
   * `VRAM [mib]` -> `VRAM k=v ...`; `QUIT` ends the engine.
   * expert index (`--expert-index DIR`, INFO expert_index=1): `route=NAME` on a GEN or GENT writes DIR/NAME.route before
     its DONE (read_route: the prompt's routing and the decode's apart); `keep=0` leaves no conversation and teaches the
-    tier nothing. `PLACE <name> [top=K] [max=N] [step=N]`, between requests, moves DIR/<name>.want's experts into the
+    tier nothing. `PLACE <name> [top=K] [max=N] [step=N] [hot=V]`, between requests, moves DIR/<name>.want's experts into the
     VRAM tier: `PLACING <name> planned=N` as its steps begin (a STOP before it is dropped, as before RESUME), then
     `PLACE <name> wanted=N kept=N planned=N moved=N noplace=N steps=N bytes=N ms=X stopped=0|1`, or ERR; a STOP or
     the next line ends it between its steps.
@@ -937,12 +937,15 @@ class ProcessEngine:
     _place_seq = itertools.count(1)
 
     def place(self, want: dict, cancel, top: int | None = None, most: int | None = None, step: int | None = None,
-              timeout: float | None = None) -> dict:
+              timeout: float | None = None, hot: float | None = None) -> dict:
         """PLACE: write `want` ({layers, experts} with `parts` as read_route gives them, or one `count`) as a want file
         in the index directory and move its experts into the VRAM tier between requests, in steps (`top` per layer,
-        at most `most`, `step` at a time). stop_place(), or `cancel` set, sends STOP, which ends it after the step in
-        flight (sent again at PLACING when it came first). The PLACE line's facts. Caller holds the service FIFO.
-        ValueError: no index, or the engine's refusal."""
+        at most `most`, `step` at a time; an expert in VRAM gives up its slot while its routing count is under `hot`,
+        infinity for any). stop_place(), or `cancel` set, sends STOP, which ends it after the step in flight (sent
+        again at PLACING when it came first). The PLACE line's facts. Caller holds the service FIFO.
+        ValueError: no index, a `hot` that is not a count, or the engine's refusal."""
+        if hot is not None and (isinstance(hot, bool) or not isinstance(hot, (int, float)) or not hot >= 0):
+            raise ValueError("PLACE: hot is a count of at least 0")
         if not self.index_dir:
             raise ValueError("PLACE: the engine runs without --expert-index")
         if getattr(self, "batch", 0):
@@ -957,6 +960,8 @@ class ProcessEngine:
                 counts[i] = counts.get(i, 0.0) + c
         write_want(Path(self.index_dir) / f"{name}.want", want["layers"], want["experts"], counts)
         settings = "".join(f" {k}={int(v)}" for k, v in (("top", top), ("max", most), ("step", step)) if v is not None)
+        if hot is not None:
+            settings += " hot=inf" if hot == float("inf") else f" hot={float(hot):g}"
         with self.wlock:
             try:
                 self.proc.stdin.write(f"PLACE {name}{settings}\n")

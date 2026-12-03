@@ -29,8 +29,11 @@ between two runs of its own, so no such comparison holds there.
 | A draft (`/v1/ahead/prefill`) from a project the engine is not working on | The project's vector, after the draft is read, in the same turn. |
 | A request in a project | Nothing; its decode routing is learned once it ends. |
 
-A placement moves each layer's 128 most wanted experts that are not in VRAM yet, into the slots of resident experts the
-live conversation is not routing to. It runs between requests in steps of `adapt-swaps` experts; a request, a draft
+A placement moves each layer's most wanted experts that are not in VRAM yet (two thirds of the VRAM slots a layer has,
+rounded up, and at most the 128 a vector keeps), into the slots of resident experts the live conversation is not
+routing to. Where a layer has fewer VRAM slots than the 128 a vector keeps, a reply routes to more experts of a layer
+than the card holds and every slot holds one routed lately, so there a placement takes the least routed resident
+experts whatever their count. It runs between requests in steps of `adapt-swaps` experts; a request, a draft
 or another model's turn that arrives meanwhile stops it after the step in flight, and the tier is whole after every
 step. The adaptive tier carries on from there.
 
@@ -80,7 +83,9 @@ there). Telling the opening replies apart adds 4 points, the draft's likeness 1 
 routing by itself held 72%, less than the project's vector. For a reply after a tool call no entry held more than the
 project's vector (73% at 128 a layer, 85% at every slot, which the adaptive tier reaches without help), so nothing is
 placed for those.
-At 192 a wrong entry cost more than at 128. Vectors keep and placements ask for 128.
+At 192 a wrong entry cost more than at 128. Vectors keep 128 a layer, and a placement asks for two thirds of the VRAM
+slots a layer has (`expert_slots` over the layers; 128 where a layer has 192), so the adaptive tier keeps the same share
+of a tier that holds fewer experts.
 
 ## Endpoints
 
@@ -165,7 +170,7 @@ beside batch slots (its counts include theirs), a `keep=0` request and one a `ST
 
 ### PLACE
 
-`PLACE NAME [top=K] [max=N] [step=N]`, between requests. Once the plan is made, a line opens the steps; the reply ends them:
+`PLACE NAME [top=K] [max=N] [step=N] [hot=V]`, between requests. Once the plan is made, a line opens the steps; the reply ends them:
 
 ```
 PLACING NAME planned=P
@@ -175,8 +180,8 @@ PLACE NAME wanted=W kept=K planned=P moved=M noplace=X steps=S bytes=B ms=T stop
 A `STOP` sent before `PLACING` is dropped, as one sent before a request's `RESUME`; send it again after.
 
 The want is each layer's `top` pairs of highest weight (default 32). `kept` of them were resident already. The missing ones come in
-best first, by their share of their layer's weight, at most `max`. Each takes the slot of a resident expert outside the want that was
-routed less than twice lately, the least routed first, then the least wanted, then the profile's worst rank. A placement moves
+best first, by their share of their layer's weight, at most `max`. Each takes the slot of a resident expert outside the want whose
+count of late routing is under `hot` (default 2; `inf` for any count), the least routed first, then the least wanted, then the profile's worst rank. A placement moves
 `step` experts at a time (default `adapt-swaps`) with the adaptive rounds' copies, and each step finishes before the next line or
 `STOP` is checked, so the tier is always whole. `moved` is what was swapped, `noplace` what waited for a free place in the RAM copy,
 `bytes` the bytes copied both ways. The placed experts count as routed twice until the next `keep=1` request: a `keep=0`
@@ -204,7 +209,7 @@ are each part's routed rows. A `.want` has one part of weights (two are summed).
 ### From the server
 
 `ProcessEngine.generate` passes `route` (a name) and `keep` (`False` sends `keep=0`) from its sampling dictionary.
-`ProcessEngine.place(want, cancel, top=None, most=None, step=None)` writes the want file, sends `PLACE`, sends `STOP` when
+`ProcessEngine.place(want, cancel, top=None, most=None, step=None, hot=None)` writes the want file, sends `PLACE`, sends `STOP` when
 `stop_place()` is called (a request's `preempt_drafts` does, from the request's own thread) or `cancel` is set (again at
 `PLACING` if it came first), removes the file and returns the reply's facts as a dictionary.
 `ProcessEngine.index_read(prompt, cancel, route, max_new=0)` reads a text with `keep=0 route=NAME` and generates `max_new`

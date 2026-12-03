@@ -4,6 +4,7 @@
 #include "basalt/core/expert_cache.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <sstream>
@@ -31,9 +32,10 @@ int QfnRuntime::init_index() {
     return 0;
 }
 
-// PLACE <name> [top=K] [max=N] [step=N]: <name>.want's top K experts of each layer, moved into the VRAM tier by
-// the adaptive rounds' copies, N swaps a step; before each step a waiting line or a STOP ends the placement,
-// with every step taken complete (the residency table is whole after each). "PLACING <name> planned=N" opens the
+// PLACE <name> [top=K] [max=N] [step=N] [hot=V]: <name>.want's top K experts of each layer, moved into the VRAM
+// tier by the adaptive rounds' copies, N swaps a step; before each step a waiting line or a STOP ends the
+// placement, with every step taken complete (the residency table is whole after each). A resident expert gives up
+// its slot only while its routing count is under V, the least routed first. "PLACING <name> planned=N" opens the
 // steps, as RESUME opens a request: a STOP sent before it is dropped
 void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
     const auto t0 = Clock::now();
@@ -49,6 +51,7 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
         return;
     }
     int64_t top = kPlaceTop, most = std::numeric_limits<int64_t>::max(), step = o.adapt_swaps;
+    float hot = kPlaceHot;
     for (std::string kv; in >> kv;) {
         const size_t eq = kv.find('=');
         const std::string key = eq == std::string::npos ? kv : kv.substr(0, eq);
@@ -56,10 +59,11 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
         if (key == "top") top = v;
         else if (key == "max") most = v;
         else if (key == "step") step = v;
+        else if (key == "hot") hot = eq == std::string::npos ? -1.0f : std::strtof(kv.c_str() + eq + 1, nullptr);
         else { e = "PLACE: unknown setting " + kv; return; }
     }
-    if (top < 1 || most < 0 || step < 1) {
-        e = "PLACE: top and step at least 1, max at least 0";
+    if (top < 1 || most < 0 || step < 1 || !(hot >= 0.0f)) {   // a count that is not a number fails the last test too
+        e = "PLACE: top and step at least 1, max and hot at least 0";
         return;
     }
     basalt::core::RouteVector want;
@@ -84,7 +88,7 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
         prior_at[i] = (int64_t) k;
     }
     const basalt::core::PlacePlan plan = basalt::core::place_swaps(g.n_layers, g.n_expert, w, host_res, seen,
-                                                                   prof_rank, xq_across, top, kPlaceHot, most);
+                                                                   prof_rank, xq_across, top, hot, most);
     // the steps begin: a STOP from here on is this placement's (one before it was dropped above)
     std::printf("PLACING %s planned=%zu\n", name.c_str(), plan.swaps.size());
     std::fflush(stdout);

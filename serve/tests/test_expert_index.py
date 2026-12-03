@@ -5,6 +5,7 @@ over the mock: the store, the paths a request names, a project's files, placemen
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import struct
@@ -17,6 +18,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 
@@ -169,6 +171,13 @@ class Place(unittest.TestCase):
         self.assertFalse((Path(d) / "index" / f"{name}.want").exists())     # removed once answered
         self.assertEqual(read_route(Path(d) / "index" / f"{name}.seen")["parts"],
                          [{"rows": 0, "count": {1: 2.0, 9: 1.0}}])
+        # the bar an expert in VRAM is kept above: sent when given, a count or infinity
+        for hot, tail in ((math.inf, " top=16 hot=inf"), (0.5, " top=16 hot=0.5"), (0, " top=16 hot=0")):
+            engine.place(want, threading.Event(), top=16, hot=hot)
+            self.assertTrue(lines.read_text().splitlines()[-1].endswith(tail), hot)
+        for bad in (-1, float("nan"), True, "2"):
+            with self.assertRaises(ValueError):
+                engine.place(want, threading.Event(), hot=bad)
 
     def test_cancel_stops_the_placement(self):
         engine, lines, d = self.engine()
@@ -782,6 +791,48 @@ class IndexServer(unittest.TestCase):
         self.assertEqual(self.call("POST", "/v1/project/open", {"path": str(self.tmp / "missing")})[0], 400)
         self.chat("next")
         self.assertEqual(self.svc.history[-1]["placement"]["moved"], body["moved"])   # the request after it says so
+
+    def test_a_placement_asks_for_a_share_of_the_slots_a_layer_has(self):
+        index = self.svc.index
+        self.assertEqual(index.top(48), TOP)                                # the engine names no slots: a vector's width
+        for slots, top in ((48 * 192, 128), (48 * 191 + 11, 128), (48 * 81, 54), (48 * 12 + 1, 9), (1, 1),
+                           (48 * 4096, TOP), (0, TOP), (True, TOP), ("9", TOP)):
+            self.engine.info["expert_slots"] = slots
+            self.assertEqual(index.top(48), top, slots)
+        self.assertEqual(index.top(0), TOP)
+        # the want a placement sends names no more than that of any layer
+        self.chat("hello")
+        index.current = None
+        p = index.project(str(self.proj))
+        whole, _, _ = index.want(p, [], top=TOP)
+        widest = max(Counter(i // p.experts for i in whole["count"]).values())
+        self.assertGreater(widest, 2)
+        self.engine.info["expert_slots"] = 3 * p.layers                     # three slots a layer: two of them
+        status, body = self.call("POST", "/v1/project/open", {"path": str(self.proj)})
+        self.assertEqual((status, body["status"]), (200, "placed"))
+        sent = self.engine.places[-1]
+        self.assertEqual(max(Counter(i // sent["experts"] for i in sent["count"]).values()), 2)
+        self.assertTrue(set(sent["count"]) <= set(whole["count"]))
+
+    def test_a_small_card_gives_up_any_slot_to_a_placement(self):
+        index = self.svc.index
+        self.assertIsNone(index.hot(48))                                    # the engine names no slots: its own bar
+        for slots, hot in ((48 * TOP, None), (48 * 191 + 11, None), (48 * TOP - 1, math.inf), (48 * 68 + 29, math.inf),
+                           (1, math.inf), (0, None), (True, None), ("9", None)):
+            self.engine.info["expert_slots"] = slots
+            self.assertEqual(index.hot(48), hot, slots)
+        self.assertIsNone(index.hot(0))
+        # the placement the server sends carries it
+        self.chat("hello")
+        index.current = None
+        p = index.project(str(self.proj))
+        self.engine.info["expert_slots"] = 3 * p.layers
+        self.assertEqual(self.call("POST", "/v1/project/open", {"path": str(self.proj)})[1]["status"], "placed")
+        self.assertEqual(self.engine.place_hot, math.inf)
+        self.engine.info["expert_slots"] = TOP * p.layers                   # a card that holds a vector's width
+        index.placed_key = None
+        self.assertEqual(self.call("POST", "/v1/project/open", {"path": str(self.proj)})[1]["status"], "placed")
+        self.assertIsNone(self.engine.place_hot)
 
     def test_a_request_stops_a_placement(self):
         self.chat("hello")
