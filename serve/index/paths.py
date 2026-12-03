@@ -66,6 +66,26 @@ def _calls(message) -> list:
     return out
 
 
+def last_user_text(req) -> str | None:
+    """The text of a chat request's last user message that has one (in a draft's body, the message being written);
+    None when there is none."""
+    if not isinstance(req, dict):
+        return None
+    items = req.get("messages")
+    if items is None:
+        items = req.get("input")
+    if isinstance(items, str):
+        return items or None
+    if not isinstance(items, list):
+        return None
+    for m in reversed(items):
+        if isinstance(m, dict) and m.get("role") == "user":
+            text = _user_text(m)
+            if text:
+                return text
+    return None
+
+
 def texts_in_play(req: dict) -> list[str]:
     """The texts of a chat request (chat completions, messages or responses body) that may name paths, newest
     first: the last user text, then the tool calls of the last TOOL_TURNS assistant turns."""

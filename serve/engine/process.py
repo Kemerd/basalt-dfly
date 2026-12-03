@@ -2130,15 +2130,19 @@ class ProcessEngine:
             return [{"owner": self.slot_thread[b] if self.slot_busy[b] else None, "held": self.slot_held[b]}
                     for b in range(self.batch)]
 
-    def read_ahead(self, prompt: PromptText, cancel, session=None) -> dict | None:
+    def read_ahead(self, prompt: PromptText, cancel, session=None, route: str | None = None) -> dict | None:
         """Read a draft (a chat whose last message is still being written) into the conversation and generate nothing:
         `GENT 0 draft=1`, the engine holding back the unfinished last word. In --batch, only while no slot runs and
         nothing waits, as `SGENT` on the session's slot, else on a slot no session owns. None when it cannot run now;
-        else its DONE's figures (done_fields). `cancel` or stop_draft() stops it at once."""
+        else its DONE's figures (done_fields). `cancel` or stop_draft() stops it at once. `route` (solo engines with
+        the expert index): the read writes what it routed to the index directory's NAME.route."""
         if not self.alive() or not self.info.get("text_prompt") or not self.can_stop:
             return None
         if not getattr(self, "batch", 0):
-            return self._read_ahead(prompt, cancel, None)
+            keys = " draft=1"
+            if route is not None and self.index_dir and ROUTE_NAME.fullmatch(route):
+                keys += f" route={route}"
+            return self._read_ahead(prompt, cancel, None, keys=keys)
         if not self.info.get("solo_any_slot") or not self.ctl.acquire(blocking=False):
             return None
         try:

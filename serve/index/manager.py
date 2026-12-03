@@ -18,8 +18,8 @@ import time
 from pathlib import Path
 
 from serve.engine.process import read_route
-from serve.index.paths import paths_in_play, strings, texts_in_play
-from serve.index.store import TOP, ProjectIndex, layer_shares, norm_key, sparse_top
+from serve.index.paths import last_user_text, paths_in_play, strings, texts_in_play
+from serve.index.store import ROOT_WEIGHT, TOP, ProjectIndex, dense_of, layer_shares, norm_key, sparse_top
 from serve.index.walk import project_files, read_text
 
 ROUTE_MIXED, ROUTE_THROWAWAY = 1, 2          # route file flags: ran beside batch slots, a keep=0 read
@@ -32,6 +32,9 @@ INDEX_READ_TOKENS = 4096                     # the most of a file one index read
 MAX_LOADED = 16                              # projects held in memory; the least recently used clean one goes first
 MAX_SAVED = 128                              # project indexes kept on disk; the least recently updated go first
 RUN_KEEP_S = 3600.0                          # how long a finished indexer run's status stays
+SIG_MIN_ROWS = 6                             # rows of a message a signature needs before it is compared
+SIG_SLACK = 16                               # rows a read may take past the message's own tokens: the turn's two ends
+MAX_SESSIONS = 64                            # sessions whose message signature is kept; the oldest goes first
 
 
 def root_key(root: str) -> str:
@@ -59,11 +62,19 @@ class ExpertIndex:
     """One model's expert index: its projects, placements, learning and indexer runs. `svc` is the Service it serves;
     `index_dir` the engine's --expert-index directory."""
 
-    def __init__(self, svc, index_dir, files_lookup: bool = False):
+    def __init__(self, svc, index_dir, files_lookup: bool = False, kinds_lookup: bool = False):
         self.svc = svc
         self.dir = Path(index_dir)
         self.projects_dir = self.dir / "projects"
         self.files_lookup = files_lookup             # named paths' own vectors join a want (else the project's alone)
+        # a placement made while a message is written is for the reply that opens the turn: what such replies routed
+        # to, in the project and in every project, the ones whose messages read like the draft, and the routing of
+        # the latest prediction made from the draft (a fork request)
+        self.kinds_lookup = kinds_lookup
+        self.general: ProjectIndex | None = None     # every project's opening replies (DIR/general), once needed
+        self.sigs: dict = {}                         # session -> {"count", "rows"}: the message being written
+        self.turns: dict = {}                        # session -> {"text", "sig"}: the turn being answered
+        self.forecast: dict = {}                     # session -> (root key, vec): its latest prediction's routing
         self.router = None                           # set by serve(): idle work takes a draft's turn
         self.lock = threading.RLock()
         self.projects: dict[str, ProjectIndex] = {}  # root key -> its index, least recently used first
@@ -150,16 +161,101 @@ class ExpertIndex:
         if project is None:
             return None
         paths = paths_in_play(texts_in_play(req), project.names(), project.root)
-        return {"project": project, "paths": paths}
+        ctx = {"project": project, "paths": paths}
+        if self.kinds_lookup:
+            ctx["text"] = last_user_text(req) or ""
+            ctx["tokens"] = self._tokens(ctx["text"])
+        return ctx
+
+    def _tokens(self, text: str) -> int:
+        """The tokens of a message's text, by the server's tokenizer (an estimate from its length without one)."""
+        if not text:
+            return 0
+        try:
+            return len(self.svc.tok.encode(text))
+        except Exception:                              # a tokenizer that cannot count this text: its length will do
+            return len(text) // 4 + 1
+
+    # ---- the signature of a message: what reading it routed to ----
+
+    def draft_route(self, ctx) -> str | None:
+        """The route file name a draft's read reports under, or None when its routing is not wanted."""
+        if not self.kinds_lookup or not ctx:
+            return None
+        return f"d{os.getpid()}_{next(self._seq)}"
+
+    def draft_read(self, ctx, session, name: str, res) -> None:
+        """A draft's read ended: what it routed to (its route file, removed once read) is added to the signature of
+        the message being written in `session`."""
+        path = self.dir / f"{name}.route"
+        r = read_route(path)
+        with contextlib.suppress(OSError):
+            path.unlink()
+        if not ctx or r is None or not r["parts"] or res is None or res.get("finish") == "cancel":
+            return
+        if r["flags"] & (ROUTE_MIXED | ROUTE_THROWAWAY | ROUTE_STOPPED) or \
+                not ctx["project"].fit(r["layers"], r["experts"]):
+            return
+        self._add_signature(session, r["parts"][0], int(ctx.get("tokens") or 0))
+
+    def _add_signature(self, session, part: dict, tokens: int) -> None:
+        """Add one read's rows to the session's message signature. A read of more rows than the message has read
+        history as well and adds nothing; rows that would take the sum past the message mean the engine read the
+        message again from its start, and the sum starts again with them."""
+        rows, room = int(part.get("rows") or 0), tokens + SIG_SLACK
+        if rows <= 0 or rows > room:
+            return
+        with self.lock:
+            acc = self.sigs.pop(session, None)
+            if acc is None or acc["rows"] + rows > room:
+                acc = {"count": {}, "rows": 0}
+            for i, c in part["count"].items():
+                acc["count"][i] = acc["count"].get(i, 0.0) + c
+            acc["rows"] += rows
+            self.sigs[session] = acc                   # the most recently written, last
+            while len(self.sigs) > MAX_SESSIONS:
+                del self.sigs[next(iter(self.sigs))]
+
+    def signature(self, session, project: ProjectIndex):
+        """The signature of the message being written in `session` (per-layer shares), or None while fewer than
+        SIG_MIN_ROWS of its rows were read."""
+        with self.lock:
+            acc = self.sigs.get(session)
+            if acc is None or acc["rows"] < SIG_MIN_ROWS or not project.n:
+                return None
+            return layer_shares(acc["count"], project.layers, project.experts)
+
+    def _turn_signature(self, ctx, session) -> tuple:
+        """(the signature of the turn a request answers, whether this request opens the turn). A turn's later
+        requests (after tool calls) carry the same last user text and take the signature its first one had."""
+        key = hashlib.sha256((ctx.get("text") or "").encode("utf-8", "replace")).hexdigest()
+        with self.lock:
+            turn = self.turns.get(session)
+            if turn is not None and turn["text"] == key:
+                return turn["sig"], False
+            sig = self.signature(session, ctx["project"])
+            self.sigs.pop(session, None)
+            self.turns.pop(session, None)
+            self.turns[session] = {"text": key, "sig": sig}
+            while len(self.turns) > MAX_SESSIONS:
+                del self.turns[next(iter(self.turns))]
+            return sig, True
 
     # ---- learning ----
 
-    def ticket(self, ctx) -> dict | None:
-        """A route file name for a request in a project, and what its passes report."""
-        if not ctx:
+    def ticket(self, ctx, session=None, fork: bool = False) -> dict | None:
+        """A route file name for a request in a project, and what its passes report. A fork (a side request: a
+        prediction, say) gets one only under the kinds lookup, and teaches the index nothing."""
+        if not ctx or (fork and not self.kinds_lookup):
             return None
+        sig, opens = (None, False) if fork or not self.kinds_lookup else self._turn_signature(ctx, session)
+        if not fork:
+            with self.lock:
+                self.forecast.pop(session, None)       # (a prediction was for the turn this request answers)
         return {"name": f"q{os.getpid()}_{next(self._seq)}", "project": ctx["project"], "paths": ctx["paths"],
-                "count": {}, "rows": 0, "skip": False, "calls": []}
+                "count": {}, "rows": 0, "skip": False, "calls": [], "sig": sig, "session": session, "fork": fork,
+                # a turn's first request that no draft came before: its own prompt read is the message's signature
+                "own_sig": opens and sig is None, "tokens": int(ctx.get("tokens") or 0), "opens": opens}
 
     def took(self, ticket: dict) -> None:
         """One pass of the request ended: add its decode routing (its route file, removed once read)."""
@@ -172,6 +268,15 @@ class ExpertIndex:
         if r["flags"] & (ROUTE_MIXED | ROUTE_THROWAWAY) or not ticket["project"].fit(r["layers"], r["experts"]):
             ticket["skip"] = True
             return
+        if ticket.get("own_sig"):
+            ticket["own_sig"] = False                  # (the first pass only: later ones read the reply so far)
+            read = r["parts"][0]
+            if SIG_MIN_ROWS <= int(read["rows"]) <= ticket["tokens"] + SIG_SLACK:
+                ticket["sig"] = layer_shares(read["count"], r["layers"], r["experts"])
+                with self.lock:
+                    turn = self.turns.get(ticket["session"])
+                    if turn is not None and turn["sig"] is None:
+                        turn["sig"] = ticket["sig"]
         part = r["parts"][1]
         for i, c in part["count"].items():
             ticket["count"][i] = ticket["count"].get(i, 0.0) + c
@@ -182,14 +287,33 @@ class ExpertIndex:
         """The request ended: fold its decode routing into the project and the files in play, then place what the
         reply's tool calls name (in the background: the next request stops it)."""
         project = ticket["project"]
+        learns = not ticket["skip"] and ticket["rows"] >= LEARN_MIN_ROWS and ticket.get("dims")
+        if ticket.get("fork"):
+            # a prediction made from the draft: where it routed joins the placement for the turn it predicts
+            dense = layer_shares(ticket["count"], *ticket["dims"]) if learns else None
+            if dense is not None:
+                with self.lock:
+                    self.forecast.pop(ticket["session"], None)
+                    self.forecast[ticket["session"]] = (root_key(project.root), sparse_top(dense, *ticket["dims"]))
+                    while len(self.forecast) > MAX_SESSIONS:
+                        del self.forecast[next(iter(self.forecast))]
+                threading.Thread(target=self._place_later, args=(project, ticket["paths"], ticket["session"], True),
+                                 daemon=True, name="expert-index-place").start()
+            return
         with self.lock:
             self.current = root_key(project.root)
             self.placed_key = None
             self.projects.setdefault(self.current, project)   # (one unloaded while the request ran comes back)
-        if not ticket["skip"] and ticket["rows"] >= LEARN_MIN_ROWS and ticket.get("dims"):
+        if learns:
             dense = layer_shares(ticket["count"], *ticket["dims"])
             if dense is not None:
-                project.learn([rel for kind, rel in ticket["paths"] if kind == "file"], dense)
+                opens = bool(ticket.get("opens"))
+                project.learn([rel for kind, rel in ticket["paths"] if kind == "file"], dense, opens)
+                general = self._general(*ticket["dims"]) if opens else None
+                if general is not None:
+                    general.learn([], dense, True)
+                    if ticket.get("sig") is not None:
+                        general.learn_past(ticket["sig"], dense)
                 with self.lock:
                     self.stats["learned"] += 1
                 self.save_soon()
@@ -214,7 +338,8 @@ class ExpertIndex:
         with self.lock:
             self._save_timer = None
             projects = list(self.projects.values())
-        for p in projects:
+            general = self.general
+        for p in projects + ([general] if general is not None else []):
             try:
                 p.save()
             except OSError as e:
@@ -263,32 +388,79 @@ class ExpertIndex:
 
     # ---- placement ----
 
-    def want(self, project: ProjectIndex, paths) -> tuple[dict | None, list[str]]:
-        """The want file's content for this project and these paths (ProcessEngine.place), and the paths used."""
-        dense, used = project.want(paths, self.files_lookup)
-        if dense is None:
+    def _general(self, layers: int, experts: int) -> ProjectIndex | None:
+        """The index of every project's opening replies, loaded when first needed; None when it cannot take the
+        model's dimensions."""
+        with self.lock:
+            if self.general is None:
+                self.general = ProjectIndex.load(self.dir / "general", "*")
+            return self.general if self.general.fit(layers, experts) else None
+
+    def typing_want(self, project: ProjectIndex, sig, session) -> tuple:
+        """What to place while a message is written in this project, for the reply that will open the turn: what
+        opening replies routed to in the project and in every project, the kept ones weighed by how alike their
+        messages are to this one (`sig`, its signature so far), and the session's latest prediction, at equal
+        weights over a quarter of the project's vector; with the names of the parts used. (None, []) when there is
+        none of them yet."""
+        if not project.n:
             return None, []
+        parts, used = [], []
+
+        def add(name: str, vec) -> None:
+            if vec is not None:
+                parts.append(vec)
+                used.append(name)
+
+        add("opening", project.opening_vector())
+        general = self._general(project.layers, project.experts)
+        if general is not None:
+            add("opening:all", general.opening_vector())
+            if sig is not None:
+                add("alike", general.past_vector(sig))
+        with self.lock:
+            guess = self.forecast.get(session)
+        if guess is not None and guess[0] == root_key(project.root):
+            add("prediction", dense_of(guess[1], project.n))
+        if not parts:
+            return None, []
+        total = sum(parts)
+        root = project.root_vector()
+        return (total if root is None else total + ROOT_WEIGHT * root), used
+
+    def want(self, project: ProjectIndex, paths, sig=None, session=None,
+             typing: bool = False) -> tuple[dict | None, list[str], list[str]]:
+        """The want file's content (ProcessEngine.place), the paths used and the parts used: under the kinds lookup
+        and while a message is written (`typing`), typing_want's for its signature and session (parts, no paths);
+        else for this project and these paths (paths, no parts)."""
+        dense, parts = self.typing_want(project, sig, session) if typing and self.kinds_lookup else (None, [])
+        used = []
+        if dense is None:
+            dense, used = project.want(paths, self.files_lookup)
+        if dense is None:
+            return None, [], []
         idx, w = sparse_top(dense, project.layers, project.experts, TOP)
         if not len(idx):
-            return None, []
+            return None, [], []
         return {"layers": project.layers, "experts": project.experts,
-                "count": {int(i): float(x) for i, x in zip(idx, w)}}, used
+                "count": {int(i): float(x) for i, x in zip(idx, w)}}, used, parts
 
-    def place(self, project: ProjectIndex, paths, stop: threading.Event, holding: bool = False) -> dict:
-        """Place this project's experts (with `paths` in play) while the engine is idle: the engine's PLACE facts
-        under "status" placed or stopped; "kept" when it holds this placement already; "skipped" when the engine is
-        busy or cannot place; "no_index" when the project has nothing to place."""
-        want, used = self.want(project, paths)
+    def place(self, project: ProjectIndex, paths, stop: threading.Event, holding: bool = False, sig=None,
+              session=None, typing: bool = False) -> dict:
+        """Place this project's experts (want()'s, for the same arguments) while the engine is idle: the engine's
+        PLACE facts under "status" placed or stopped; "kept" when it holds these experts already; "skipped" when the
+        engine is busy or cannot place; "no_index" when the project has nothing to place."""
+        want, used, parts = self.want(project, paths, sig, session, typing)
         if want is None:
             return {"status": "no_index"}
-        key = (root_key(project.root), tuple(used), project.changed)
+        named = {"paths": used, **({"parts": parts} if parts else {})}
+        key = (root_key(project.root), frozenset(want["count"]))
         with self.lock:
             if key == self.placed_key:
-                return {"status": "kept", "paths": used}
+                return {"status": "kept", **named}
         facts = self.svc.place_experts(want, stop, holding=holding, top=TOP)
         if facts is None:
             return {"status": "skipped"}
-        out = {"status": "stopped" if facts.get("stopped") else "placed", "paths": used,
+        out = {"status": "stopped" if facts.get("stopped") else "placed", **named,
                **{k: facts.get(k) for k in ("moved", "kept", "wanted", "ms", "stopped")}}
         with self.lock:
             self.stats["placements"] += 1
@@ -297,7 +469,8 @@ class ExpertIndex:
             self.stats["stopped"] += int(bool(facts.get("stopped")))
             if not facts.get("stopped"):
                 self.placed_key, self.current = key, key[0]
-            self.last = self.latest = {"root": project.root, **{k: out[k] for k in ("moved", "ms", "stopped", "paths")}}
+            self.last = self.latest = {"root": project.root, **named,
+                                       **{k: out[k] for k in ("moved", "ms", "stopped")}}
         return out
 
     def take_last(self) -> dict | None:
@@ -310,13 +483,15 @@ class ExpertIndex:
         """/v1/status: the counters, the root the engine works on and the latest placement."""
         with self.lock:
             return {**self.stats, "current": self.current, "files_lookup": self.files_lookup,
+                    "kinds_lookup": self.kinds_lookup,
                     "last_placement": dict(self.latest) if self.latest else None}
 
-    def _place_later(self, project: ProjectIndex, paths) -> None:
+    def _place_later(self, project: ProjectIndex, paths, session=None, typing: bool = False) -> None:
         """Idle placement from a thread of its own: a draft's turn, then the engine's."""
         with self.idle_turn() as ok:
             if ok:
-                self.place(project, paths, threading.Event())
+                sig = self.signature(session, project) if typing and self.kinds_lookup else None
+                self.place(project, paths, threading.Event(), sig=sig, session=session, typing=typing)
 
     @contextlib.contextmanager
     def idle_turn(self):
@@ -335,12 +510,17 @@ class ExpertIndex:
         if project is None:
             raise ValueError("path: an existing directory that is not a file system root or the home folder")
         out = {"object": "project", "root": project.root, "indexed_files": len(project.files)}
-        return {**out, **self.place(project, [], stop)}
+        return {**out, **self.place(project, [], stop, typing=True)}
 
-    def after_draft(self, ctx: dict, stop) -> dict | None:
-        """A draft was read in this project: place it when the engine works on another project, or (files lookup)
-        when the draft names paths. The draft's turn is held."""
+    def after_draft(self, ctx: dict, stop, session=None) -> dict | None:
+        """A draft was read in this project: place it when the engine works on another project, (files lookup) when
+        the draft names paths, or (kinds lookup) when there is something to place for the reply that will open the
+        turn. The draft's turn is held."""
         project, paths = ctx["project"], ctx["paths"]
+        if self.kinds_lookup:
+            sig = self.signature(session, project)
+            if self.typing_want(project, sig, session)[0] is not None:
+                return self.place(project, paths, stop, holding=True, sig=sig, session=session, typing=True)
         with self.lock:
             same = self.current == root_key(project.root)
         if same and not (self.files_lookup and paths):

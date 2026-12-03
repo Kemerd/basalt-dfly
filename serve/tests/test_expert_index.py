@@ -29,7 +29,7 @@ from serve.engine.process import ProcessEngine, read_route, write_route, write_w
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.index.paths import paths_in_play, texts_in_play
-from serve.index.store import TOP, ProjectIndex, layer_shares, sparse_top
+from serve.index.store import MAX_PAST, TOP, ProjectIndex, layer_shares, sparse_top
 from serve.index.walk import denied, project_files, read_text
 from serve.service import Service
 from serve.util.text import ByteTokenizer
@@ -396,6 +396,45 @@ class Store(unittest.TestCase):
         self.assertEqual(len(idx), 2 * TOP)
         self.assertEqual(set(idx.tolist()), set(range(200 - TOP, 200)) | set(range(400 - TOP, 400)))
 
+    def test_opening_replies_are_learned_apart_and_saved(self):
+        p = ProjectIndex(self.dir / "p", "/work/proj")
+        p.fit(2, 8)
+        self.assertIsNone(p.opening_vector())
+        p.learn([], shares(2, 8, {0: 1.0, 8: 1.0}), opens=True)
+        p.learn([], shares(2, 8, {5: 1.0, 13: 1.0}))                    # a reply after a tool call
+        self.assertEqual((p.learned, p.opened), (2, 1))
+        self.assertEqual(np.flatnonzero(p.opening_vector()).tolist(), [0, 8])
+        self.assertEqual(np.flatnonzero(p.root_vector()).tolist(), [0, 5, 8, 13])
+        p.learn_past(shares(2, 8, {1: 1.0, 9: 1.0}), shares(2, 8, {0: 1.0, 8: 1.0}))
+        p.save()
+        q = ProjectIndex.load(self.dir / "p", "/work/proj")
+        self.assertEqual((q.opened, len(q.past)), (1, 1))
+        np.testing.assert_allclose(q.opening_vector(), p.opening_vector(), atol=1e-3)
+        np.testing.assert_allclose(q.past_vector(shares(2, 8, {1: 1.0, 9: 1.0})), shares(2, 8, {0: 1.0, 8: 1.0}),
+                                   atol=1e-3)
+        q.fit(4, 8)                                                     # another model: all of it starts again
+        self.assertEqual((q.opened, q.past, q.opening_vector()), (0, [], None))
+
+    def test_past_replies_weigh_by_how_alike_their_messages_are(self):
+        p = ProjectIndex(self.dir / "p", "/work/proj")
+        p.fit(2, 8)
+        self.assertIsNone(p.past_vector(shares(2, 8, {1: 1.0})))        # nothing kept yet
+        p.learn_past(shares(2, 8, {1: 1.0, 9: 1.0}), shares(2, 8, {0: 1.0, 8: 1.0}))
+        p.learn_past(shares(2, 8, {2: 1.0, 10: 1.0}), shares(2, 8, {7: 1.0, 15: 1.0}))
+        # a message that reads like the first one: the first reply's routing, next to none of the second's
+        near = p.past_vector(shares(2, 8, {1: 9.0, 2: 1.0, 9: 9.0, 10: 1.0}))
+        self.assertGreater(near[0], 0.99)
+        self.assertLess(near[7], 0.01)
+        # one that reads like both alike: both, evenly
+        even = p.past_vector(shares(2, 8, {1: 1.0, 2: 1.0, 9: 1.0, 10: 1.0}))
+        self.assertAlmostEqual(float(even[0]), float(even[7]), places=5)
+        # one like neither still gets a blend: the weights are relative to the best
+        self.assertAlmostEqual(float(p.past_vector(shares(2, 8, {4: 1.0}))[:8].sum()), 1.0, places=5)
+        for _ in range(MAX_PAST + 3):
+            p.learn_past(shares(2, 8, {3: 1.0}), shares(2, 8, {3: 1.0}))
+        self.assertEqual(len(p.past), MAX_PAST)                          # the oldest went first
+        self.assertEqual(float(p.past_vector(shares(2, 8, {1: 1.0}))[0]), 0.0)
+
 
 class Paths(unittest.TestCase):
     FILES = ["src/glob.cpp", "src/platform/win32_backend.cpp", "tests/README.md", "docs/README.md", "include/tw/glob.hpp"]
@@ -619,6 +658,102 @@ class IndexServer(unittest.TestCase):
         self.assertEqual(self.svc.index.project(str(self.proj)).learned, 0)
         self.chat("what does src/a.cpp do", fork=False)
         self.assertEqual(self.svc.index.project(str(self.proj)).learned, 1)
+
+    # ---- the kinds lookup: placements made while a message is written ----
+
+    def turn(self, text, after_tool=False, **more):
+        """A request that opens the turn of user message `text`, or (`after_tool`) the one after its tool call."""
+        messages = [{"role": "user", "content": text}]
+        if after_tool:
+            call = {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+            messages += [{"role": "assistant", "content": "", "tool_calls": [call]},
+                         {"role": "tool", "tool_call_id": "c1", "content": "int a;"}]
+        return self.call("POST", "/v1/chat/completions", {"model": "basalt", "messages": messages, **more},
+                         {"x-basalt-project": str(self.proj)})
+
+    def test_only_the_reply_that_opens_a_turn_teaches_the_opening_entries(self):
+        index = self.svc.index
+        self.turn("what does src/a.cpp do")                              # the lookup is off: nothing is told apart
+        p = index.project(str(self.proj))
+        self.assertEqual((p.learned, p.opened, index.general), (1, 0, None))
+        index.kinds_lookup = True
+        self.turn("and src/b.cpp")
+        self.turn("and src/b.cpp", after_tool=True)                      # the same turn goes on
+        self.assertEqual((p.learned, p.opened, index.general.opened), (3, 1, 1))
+        self.turn("a new message")
+        self.assertEqual((p.opened, index.general.opened), (2, 2))
+        index.save_all()
+        self.assertTrue((self.tmp / "idx" / "general" / "index.bin").is_file())
+        self.assertEqual(index.status()["kinds_lookup"], True)
+
+    def test_a_draft_places_for_the_reply_that_will_open_the_turn(self):
+        index = self.svc.index
+        index.kinds_lookup = True
+        head = {"x-basalt-project": str(self.proj)}
+        draft = {"model": "basalt", "messages": [{"role": "user", "content": "how does src/b"}]}
+        status, body = self.call("POST", "/v1/ahead/prefill", draft, head)
+        self.assertEqual((status, body["status"]), (200, "done"))
+        self.assertEqual(body["placement"]["status"], "no_index")        # (another project's engine: nothing learned)
+        self.turn("hello")
+        # the engine works on this project now, and the draft still places: the opening entries are another want
+        status, body = self.call("POST", "/v1/ahead/prefill", draft, head)
+        self.assertEqual((status, body["placement"]["status"]), (200, "placed"))
+        self.assertEqual((body["placement"]["parts"], body["placement"]["paths"]), (["opening", "opening:all"], []))
+        places = len(self.engine.places)
+        status, body = self.call("POST", "/v1/ahead/prefill", draft, head)
+        self.assertEqual((body["placement"]["status"], len(self.engine.places)), ("kept", places))
+        # a project nothing was learned in gets every project's opening replies
+        other = self.tmp / "other"
+        other.mkdir()
+        status, body = self.call("POST", "/v1/ahead/prefill", draft, {"x-basalt-project": str(other)})
+        self.assertEqual((body["placement"]["status"], body["placement"]["parts"]), ("placed", ["opening:all"]))
+
+    def test_a_prediction_joins_the_placement_and_teaches_nothing(self):
+        index = self.svc.index
+        index.kinds_lookup = True
+        self.turn("hello")
+        p = index.project(str(self.proj))
+        places = len(self.engine.places)
+        status, _ = self.turn("which files will src/a.cpp need", fork=True)
+        self.assertEqual(status, 200)
+        self.assertEqual((p.learned, p.opened, index.general.opened), (1, 1, 1))
+        self.assertEqual(len(index.forecast), 1)
+        session = next(iter(index.forecast))
+        self.assertEqual(index.typing_want(p, None, session)[1], ["opening", "opening:all", "prediction"])
+        self.assertEqual(index.typing_want(p, None, "another session")[1], ["opening", "opening:all"])
+        start = time.monotonic()
+        while len(self.engine.places) == places:                         # placed once the prediction ended
+            self.assertLess(time.monotonic() - start, 5)
+            time.sleep(0.005)
+        self.turn("what does src/a.cpp do")                              # the turn it predicted: it is spent
+        self.assertEqual(index.forecast, {})
+
+    def test_a_message_signature_is_its_own_rows_only(self):
+        index = self.svc.index
+        index.kinds_lookup = True
+        p = index.project(str(self.proj))
+        p.fit(2, 8)
+        part = {"rows": 10, "count": {1: 10.0, 9: 10.0}}
+        index._add_signature("s", {"rows": 3, "count": {1: 3.0}}, 20)
+        self.assertIsNone(index.signature("s", p))                       # too few rows to compare
+        index._add_signature("s", part, 20)
+        index._add_signature("s", {"rows": 400, "count": {2: 400.0}}, 20)   # a read of history too: adds nothing
+        sig = index.signature("s", p)
+        self.assertEqual(np.flatnonzero(sig).tolist(), [1, 9])
+        index._add_signature("s", {"rows": 30, "count": {3: 30.0, 11: 30.0}}, 20)   # read again from its start
+        self.assertEqual(np.flatnonzero(index.signature("s", p)).tolist(), [3, 11])
+        # a turn no draft came before takes its signature from its request's own prompt read, and keeps the reply
+        req = {"messages": [{"role": "user", "content": "explain the debouncer please"}]}
+        ticket = index.ticket(index.context(str(self.proj), req), "t")
+        self.assertEqual((ticket["opens"], ticket["own_sig"], ticket["sig"]), (True, True, None))
+        write_route(self.tmp / "idx" / f"{ticket['name']}.route", 2, 8,
+                    [{"rows": 12, "count": {4: 12.0, 12: 12.0}}, {"rows": 40, "count": {2: 40.0, 10: 40.0}}], 0)
+        index.took(ticket)
+        index.finished(ticket)
+        self.assertEqual(np.flatnonzero(ticket["sig"]).tolist(), [4, 12])
+        self.assertEqual(len(index.general.past), 1)
+        self.assertGreater(index.general.past_vector(ticket["sig"])[2], 0.99)
+        self.assertEqual(index.typing_want(p, ticket["sig"], "t")[1], ["opening", "opening:all", "alike"])
 
     def test_mixed_and_throwaway_routes_teach_nothing(self):
         index = self.svc.index

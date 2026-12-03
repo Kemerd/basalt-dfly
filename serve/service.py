@@ -1253,12 +1253,18 @@ class Service:
                 if not self._draft_may_run():
                     return out
                 self.last_request_at = time.time()
-                res = read(prompt, stop, session)
-                # the expert index: a draft from a project the engine is not working on places it, in this turn
+                # the expert index: the draft's read reports its routing when the index tells kinds of work by it
                 ctx = getattr(self.request_ctx, "index", None)
+                route = self.index.draft_route(ctx) if self.index is not None and turn is self.fifo else None
+                if route is None:
+                    res = read(prompt, stop, session)
+                else:
+                    res = read(prompt, stop, session, route=route)
+                    self.index.draft_read(ctx, session, route, res)
+                # a draft from a project the engine is not working on places it, in this turn
                 if self.index is not None and ctx and res is not None and res.get("finish") != "cancel" \
                         and not stop.is_set() and turn is self.fifo:
-                    placement = self.index.after_draft(ctx, stop)
+                    placement = self.index.after_draft(ctx, stop, session)
                     if placement is not None:
                         out["placement"] = placement
             finally:
@@ -1789,8 +1795,9 @@ class Service:
         arrived = getattr(self.request_ctx, "arrived", None) or time.time()
         # the expert index, solo engines: the request reports its routing to learn from (its project and paths).
         # A fork is a side request (a prediction, say): what it writes is not the project's work and teaches nothing.
-        ticket = self.index.ticket(getattr(self.request_ctx, "index", None)) \
-            if self.index is not None and not par and (sampling or {}).get(FORK_KEY) is not True else None
+        ticket = self.index.ticket(getattr(self.request_ctx, "index", None), session,
+                                   fork=(sampling or {}).get(FORK_KEY) is True) \
+            if self.index is not None and not par else None
         if ticket is not None:
             sampling = {**(sampling or {}), ROUTE_KEY: ticket["name"]}
         with self.status_lock:

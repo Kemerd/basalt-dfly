@@ -5,6 +5,11 @@ the TOP experts of each layer. A file may hold two: `read`, what reading it rout
 moving average of what requests that named it routed to while they generated (learning). The project holds a `work`
 vector of its own, learned from every request in it. Nothing of a file's text is kept: paths, hashes and numbers.
 
+An index also tells the reply that opens a turn (the first one after the user's message) from the replies after a tool
+call, which route elsewhere: `opening` is the moving average of the opening replies alone. And it may keep the latest
+opening replies one by one (`past`): for each, `sig`, what reading the user's message routed to, and `work`, what the
+reply routed to. A draft's signature then weighs them by how alike their messages were.
+
 On disk (`index.bin`, written whole to a temporary file synced to disk and renamed, the one before kept as
 `index.bin.bak` and read when index.bin cannot be): `BXIX`, uint32 version, uint32 length of a JSON head
 (root, dimensions, per-file facts and each vector's offset and length), the head, then every vector's pair indexes
@@ -30,6 +35,8 @@ LEARN_RATE = 0.2            # a request's decode routing's weight in a learned v
 MAX_FILES = 5000            # the most files one project's index holds
 BLEND_DECAY = 0.5           # each further named path's weight against the one before it
 ROOT_WEIGHT = 0.25          # the project vector's weight under named paths
+MAX_PAST = 64               # opening replies an index keeps one by one; the oldest goes first
+PAST_SHARP = 0.1            # a past reply's weight falls by e for each this much less alike its message is than the best
 MAX_HEAD = 64 << 20         # the most bytes an index file's JSON head may take
 
 
@@ -93,6 +100,9 @@ class ProjectIndex:
         self.files: dict[str, dict] = {}
         self.work: tuple[np.ndarray, np.ndarray] | None = None   # the project's learned vector
         self.learned = 0                                         # requests folded into it
+        self.opening: tuple[np.ndarray, np.ndarray] | None = None   # the same, of the replies that open a turn
+        self.opened = 0                                          # replies folded into it
+        self.past: list[dict] = []                               # {"sig": vec, "work": vec}, oldest first
         self.lock = threading.RLock()
         self._save_lock = threading.Lock()                       # one save at a time: its temporary file and rename
         self.changed = 0                                         # counts changes: a placement's want is stale after one
@@ -118,6 +128,7 @@ class ProjectIndex:
                       f"model routes {layers}x{experts}: starting it again", flush=True)
             self.layers, self.experts = layers, experts
             self.files, self.work, self.learned = {}, None, 0
+            self.opening, self.opened, self.past = None, 0, []
             self._touch()
             return True
 
@@ -158,11 +169,15 @@ class ProjectIndex:
                 self._touch()
             return len(gone)
 
-    def learn(self, rels: list[str], dense: np.ndarray) -> None:
-        """Fold a request's decode routing (per-layer shares) into the project's vector and each named file's."""
+    def learn(self, rels: list[str], dense: np.ndarray, opens: bool = False) -> None:
+        """Fold a request's decode routing (per-layer shares) into the project's vector and each named file's, and
+        into the opening vector when the request `opens` a turn."""
         with self.lock:
             self.work = self._blend(self.work, dense)
             self.learned += 1
+            if opens:
+                self.opening = self._blend(self.opening, dense)
+                self.opened += 1
             for rel in rels:
                 entry = self.files.get(rel)
                 if entry is None:
@@ -178,7 +193,40 @@ class ProjectIndex:
         mixed = dense if vec is None else (1.0 - LEARN_RATE) * dense_of(vec, self.n) + LEARN_RATE * dense
         return sparse_top(mixed, self.layers, self.experts)
 
+    def learn_past(self, sig: np.ndarray, dense: np.ndarray) -> None:
+        """Keep an opening reply by itself: its message's signature and its decode routing (per-layer shares)."""
+        with self.lock:
+            self.past.append({"sig": sparse_top(sig, self.layers, self.experts),
+                              "work": sparse_top(dense, self.layers, self.experts)})
+            del self.past[:-MAX_PAST]
+            self._touch()
+
     # ---- reading ----
+
+    def opening_vector(self) -> np.ndarray | None:
+        """What the replies that open a turn routed to; None before the first one."""
+        with self.lock:
+            return dense_of(self.opening, self.n) if self.opening is not None else None
+
+    def past_vector(self, sig: np.ndarray) -> np.ndarray | None:
+        """The kept opening replies' routing, each weighed by how alike its message's signature is to `sig` (the
+        cosine of the two; a weight falls by e for every PAST_SHARP below the best). None when none is kept."""
+        with self.lock:
+            norm = float(np.linalg.norm(sig))
+            if not self.past or norm <= 0:
+                return None
+            like = np.zeros(len(self.past), np.float64)
+            for k, entry in enumerate(self.past):
+                idx, w = entry["sig"]
+                other = float(np.linalg.norm(w))
+                if other > 0:
+                    like[k] = float(sig[idx.astype(np.int64)] @ w) / (norm * other)
+            weight = np.exp((like - like.max()) / PAST_SHARP)
+            total = np.zeros(self.n, np.float32)
+            for x, entry in zip(weight, self.past):
+                idx, w = entry["work"]
+                total[idx.astype(np.int64)] += np.float32(x) * w
+            return total / np.float32(weight.sum())
 
     def file_vector(self, rel: str) -> np.ndarray | None:
         """A file's vector: what work on it routed to once learned, else what reading it routed to."""
@@ -313,6 +361,8 @@ class ProjectIndex:
                 head["files"][rel] = {"sha256": e.get("sha256"), "size": e.get("size"), "mtime": e.get("mtime"),
                                       "tokens": e.get("tokens"), "learned": e.get("learned", 0),
                                       "read": put(e.get("read")), "work": put(e.get("work"))}
+            head["opening"], head["opened"] = put(self.opening), self.opened
+            head["past"] = [{"sig": put(e["sig"]), "work": put(e["work"])} for e in self.past]
             head["entries"] = at
             change = self.changed
         blob = json.dumps(head, separators=(",", ":")).encode("utf-8")
@@ -363,7 +413,7 @@ class ProjectIndex:
         head = json.loads(blob.decode("utf-8"))
         layers, experts, width, entries = (int(head[k]) for k in ("layers", "experts", "width", "entries"))
         if width not in (2, 4) or not 0 < layers * experts <= 1 << 32 or \
-                not 0 <= entries <= (2 * MAX_FILES + 1) * layers * min(TOP, experts):
+                not 0 <= entries <= (2 * MAX_FILES + 2 * MAX_PAST + 2) * layers * min(TOP, experts):
             raise ValueError("dimensions outside the format")
         body = f.read(entries * (width + 2) + 1)
         if len(body) != entries * (width + 2):
@@ -383,6 +433,11 @@ class ProjectIndex:
 
         self.layers, self.experts = layers, experts
         self.learned, self.work = int(head.get("learned") or 0), take(head.get("work"))
+        self.opened, self.opening = int(head.get("opened") or 0), take(head.get("opening"))
+        for e in (head.get("past") or [])[-MAX_PAST:]:
+            sig, work = take(e.get("sig")), take(e.get("work"))
+            if sig is not None and work is not None:
+                self.past.append({"sig": sig, "work": work})
         for rel, e in (head.get("files") or {}).items():
             self.files[rel] = {"sha256": e.get("sha256"), "size": e.get("size"), "mtime": e.get("mtime"),
                                "tokens": e.get("tokens"), "learned": int(e.get("learned") or 0),

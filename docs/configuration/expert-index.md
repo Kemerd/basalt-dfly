@@ -64,6 +64,22 @@ the same run), placing a request's own routing took code replies from 182 tok/s 
 at 128 and 220 at 192 (every VRAM slot), and prose from 153 to 164, 165, 169 and 180. Entries an index can hold, at
 128: what other requests in the project routed to, code 171 to 193 tok/s; the same kind of request on the project's
 other files, 171 to 193 and, for an edit after an edit, 166 to 195 (prose 152 to 155 and 154 to 163).
+
+**The reply that opens a turn** (`--expert-index-kinds`, an A/B switch, off by default). A placement made while a message
+is written serves the first reply of the turn, and that reply routes unlike the one before it. Over 56 turns of 28 agent
+sessions in 7 projects, traced request by request, the top 128 experts a layer of the reply before held 46% of an opening
+reply's decode routing, the project's vector 77%, the named files' vectors 74% and the reply's own routing 97%. With the
+switch on the index learns a vector from the opening replies alone, in each project and over every project (`general/`
+beside `projects/`), keeps the last 64 opening replies with what the read of their user message routed to (a draft's
+read then writes a route file too), and remembers what the latest `fork` request of a session routed to. A draft, a
+session-open announce and the end of a `fork` request then place the sum of the project's opening vector, every
+project's, the kept replies weighed by how alike their message's read was to the draft's (cosine over the per-layer
+shares; a weight falls by e for every 0.1 below the best), the session's latest `fork` and a quarter of the project's
+vector. On the same turns that sum held 82%, and 81% where predictions rode the drafts (the project's vector 75%
+there). Telling the opening replies apart adds 4 points, the draft's likeness 1 and the prediction 1; a prediction's
+routing by itself held 72%, less than the project's vector. For a reply after a tool call no entry held more than the
+project's vector (73% at 128 a layer, 85% at every slot, which the adaptive tier reaches without help), so nothing is
+placed for those.
 At 192 a wrong entry cost more than at 128. Vectors keep and placements ask for 128.
 
 ## Endpoints
@@ -200,5 +216,3 @@ write the format. The `INFO` line says `expert_index=1` when the flag is on.
 - **A peer card for the guesses.** A want is a full weighted vector and a placement already orders it by confidence; a
   `peer=` key on `PLACE` would send the ranks past the main card's cut to a peer card's tier through its own copies, the
   main card keeping the confirmed ones.
-- **Nearest files.** A draft read with `route=` yields the draft's prompt routing; the files whose vectors are closest
-  to it (cosine over the sparse vectors) would join the blend beside the named ones.

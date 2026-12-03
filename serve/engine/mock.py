@@ -55,9 +55,10 @@ class MockEngine:
         with self.cv:
             return len(self.admission)
 
-    def read_ahead(self, prompt, cancel, session=None):
+    def read_ahead(self, prompt, cancel, session=None, route=None):
         """A draft's read (ProcessEngine.read_ahead): `read_s` long (read as it goes, so a test can end it early),
-        stopped by `cancel` or stop_draft(); None while a batch request runs."""
+        stopped by `cancel` or stop_draft(); None while a batch request runs. `route`: a read that ends writes the
+        route file of the rows it read (every token but the held-back last)."""
         with self.cv:
             if self.batch and self.busy:
                 return None
@@ -72,6 +73,8 @@ class MockEngine:
                     return {"generated": 0, "prompt_tokens": n, "prompt_ms": 1.0, "decode_ms": 0.0, "finish": "cancel",
                             "reused": 0, "prompt_read": 0}
                 time.sleep(0.005)
+            if route is not None and not self.batch:
+                self._route({"route": route}, list(prompt.ids())[:n - 1], [], False)
             return {"generated": 0, "prompt_tokens": n, "prompt_ms": 1.0, "decode_ms": 0.0, "finish": "stop",
                     "reused": 0, "prompt_read": n - 1}
         finally:
