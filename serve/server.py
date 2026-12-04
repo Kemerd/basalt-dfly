@@ -172,8 +172,12 @@ def plan_of(a, file_engine: list[str], cli_engine: list[str]):
     ask. It runs the engine, so the models' plans are asked for at once."""
     if not pack_model(a) or a.mock_engine:
         return None
+    from serve.engine import modelfile
+    # a config's `"expert-index": true` is the flag with no directory until the model's cache folder is read; the plan
+    # loads nothing, so any directory stands in (bare, the engine's parser would take the next flag for it)
+    words = modelfile.with_index_dir(file_engine + cli_engine, Path("."))
     try:
-        return model_plan(a.engine_bin, a.model, a.gpu, file_engine + cli_engine, a.gpu_mode, a.gpu_share)
+        return model_plan(a.engine_bin, a.model, a.gpu, words, a.gpu_mode, a.gpu_share)
     except ValueError as e:
         return e
 
