@@ -12,10 +12,14 @@ in a project or a draft comes from one the engine was not working on.
   messages, responses and [`/v1/ahead/prefill`](ahead-prefill.md) requests, beside the
   [session header](../running.md#session-affinity). A folder inside a project the indexer has read belongs to that
   project; any other folder is a project of its own. The home folder and a file system or drive root are no project.
-- **Engine needs:** a solo engine (no `parallel`), the adaptive tier on the main card (`adapt-every` and `adapt-swaps`
-  above 0, an expert tier that does not hold every expert, no `gpu-mode split`, at most one non-exclusive peer card);
-  for the indexer also the prompt cache (`prompt-cache` above 0) and a conversation cache (`conversation-cache-mib` or
+- **Engine needs:** the adaptive tier on the main card (`adapt-every` and `adapt-swaps` above 0, an expert tier that
+  does not hold every expert, no `gpu-mode split`, at most one non-exclusive peer card); for the indexer also the
+  prompt cache (`prompt-cache` above 0) and a conversation cache (`conversation-cache-mib` or
   `conversation-cache-disk-mib` above 0).
+- **Batch slots** (`parallel`, and Flash-Next serves with them): a request in a project runs alone in a slot when no
+  slot is busy and no request waits, and only such a request teaches the index. One that finds a slot busy runs beside
+  it, and one running alone that another request arrives for moves into the batch; both report their routing marked
+  mixed and teach nothing. Placements and the indexer's reads run only while no slot is busy and no request waits.
 
 Without the key no request carries a routing report and nothing is placed. Greedy output matched the build before this
 feature on 3 requests with `adapt-swaps 0`. With the adaptive tier on, that build's greedy output already differed
@@ -120,7 +124,8 @@ instead.
 
 A read runs only after a second without a request or draft, and a request stops it at once (the file is read again
 later). A read leaves no conversation (`keep=0`) but takes the session: the run's first read parks the conversation
-the engine holds in the conversation cache, and that conversation's next turn restores it from there. A second run
+the engine holds in the conversation cache, and that conversation's next turn restores it from there. With batch
+slots a read takes a slot no session holds and leaves it empty; when every slot is a session's, it waits. A second run
 reads only files whose content changed and drops the entries of files that are gone, now excluded, past `max_files` or
 no longer readable. A read costs about what a prompt read of that length does.
 
@@ -161,7 +166,7 @@ On `GEN`, `GENT` and their slot forms, between `max_new` and the ids:
 | Key | What it does |
 | --- | --- |
 | `route=NAME` | Write this request's routing to `DIR/NAME.route` before its `DONE` line. `NAME` is 1 to 64 of `A-Z a-z 0-9 _ -`. |
-| `keep=0` | The request leaves no conversation: no checkpoints while it reads, and at the end the session holds nothing past where it resumed. The routing counts the adaptive tier keeps go back to what they were, and no adaptive round runs. Not with `batch`. |
+| `keep=0` | The request leaves no conversation: no checkpoints while it reads, and at the end the session holds nothing past where it resumed. The routing counts the adaptive tier keeps go back to what they were, and no adaptive round runs. Refused on a batch admission (`BGEN`); a request alone in a slot (`SGEN`) takes it. |
 
 The prompt part counts every prompt row the request read: the batched read's routing and the verify windows up to the first
 generated token, which include the prompt's last rows. The decode part counts every verify-window row after that, rejected drafts
@@ -213,7 +218,10 @@ are each part's routed rows. A `.want` has one part of weights (two are summed).
 `stop_place()` is called (a request's `preempt_drafts` does, from the request's own thread) or `cancel` is set (again at
 `PLACING` if it came first), removes the file and returns the reply's facts as a dictionary.
 `ProcessEngine.index_read(prompt, cancel, route, max_new=0)` reads a text with `keep=0 route=NAME` and generates `max_new`
-tokens. `read_route(path)` and `write_want(path, layers, experts, counts)` in `serve/engine/process.py` read and
+tokens. With batch slots both run only while no slot is busy and no request waits, holding the control lines to their
+reply, and return `None` otherwise; `index_read` goes as `SGENT` on a slot no session holds. A request with `route=` or
+`fork=1` goes alone in a slot (`SGEN`) when no slot is busy and no request waits, also on a continuous engine, which
+runs every other request as an admission. `read_route(path)` and `write_want(path, layers, experts, counts)` in `serve/engine/process.py` read and
 write the format. The `INFO` line says `expert_index=1` when the flag is on.
 
 ## Later

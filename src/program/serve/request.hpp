@@ -45,6 +45,9 @@ protected:
     bool req_bias_present{};
     int64_t req_gprompt{};
     int64_t req_reply{};   ///< reply=N: the first N ids are the prompt, the rest the reply being written (no turn begins there)
+    /// The tokens of the reply that come before this run (past reply=N): a seeded draw counts on from them, so a reply
+    /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
+    int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
     float req_relax{};
@@ -59,7 +62,7 @@ protected:
     /// fork=1: the request reads on from the conversation and leaves it as it found it. The running state where it
     /// starts is mounted again when it ends, and it takes no checkpoint of its own. A side request that continues a
     /// message still being written (a draft's read) sends it, so the next draft and the message itself continue the
-    /// read instead of reading the message again. Dropped where fork_on() is false or the engine batches.
+    /// read instead of reading the message again. Dropped where fork_on() is false or in a batch admission.
     bool req_fork{false};
     /// The running state at `resume` of a fork=1 request, when the chain holds no checkpoint there.
     std::optional<ConvCheckpoint> fork_ck{};

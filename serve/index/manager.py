@@ -77,7 +77,7 @@ class ExpertIndex:
         self.sigs: dict = {}                         # session -> {"count", "rows"}: the message being written
         self.turns: dict = {}                        # session -> {"text", "sig"}: the turn being answered
         self.forecast: dict = {}                     # session -> (root key, vec): its latest prediction's routing
-        self.router = None                           # set by serve(): idle work takes a draft's turn
+        self.router = None                           # set by serve() or add_service: idle work takes a draft's turn
         self.lock = threading.RLock()
         self.projects: dict[str, ProjectIndex] = {}  # root key -> its index, least recently used first
         # root key -> (index folder, its files were read by the indexer), from the saved meta.json files
@@ -570,8 +570,9 @@ class ExpertIndex:
         if project is None:
             raise ValueError("path: an existing directory that is not a file system root or the home folder")
         engine = self.svc.engine
-        if getattr(engine, "batch", 0):
-            raise ValueError("the indexer needs a solo engine (no parallel slots)")
+        if getattr(engine, "batch", 0) and not (getattr(engine, "info", None) or {}).get("solo_any_slot"):
+            raise ValueError("the indexer needs an engine that reads alone: a solo one, or slots that run a request "
+                             "alone (solo_any_slot)")
         if getattr(engine, "index_read", None) is None:
             raise ValueError("this engine cannot read for the index")
         if not getattr(engine, "parks_conversations", False):

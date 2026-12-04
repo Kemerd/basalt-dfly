@@ -11,7 +11,7 @@ Protocol (one line each):
   * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]`, a newline, then nbytes of
     raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text) and answers like a GEN, with
     `PT <n> <max_new>` before the first PP line. `clip=1` cuts max_new to the room the context leaves after the prompt.
-    The slot and batch forms are SGENT and BGENT; the server uses GENT, and SGENT for a draft.
+    The slot and batch forms are SGENT and BGENT; the server uses GENT, and SGENT for a draft or an index read.
   * a read: `GEN 0`, `GENT 0` and `SGEN <slot> 0` read the prompt into the conversation and generate nothing (DONE
     with 0 tokens, all but the last prompt token read; BGEN keeps max_new >= 1). `draft=1` on GENT/SGENT: the text
     ends in a message still being written, whose unfinished last word the engine holds back. A STOP between decode
@@ -23,7 +23,7 @@ Protocol (one line each):
     and the tokens it holds.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it.
-  * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows>]]`
+  * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded>]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
     `logprobs=K`, one `BP <slot> <id> <lp> [...]` line per kept pick ahead of its `BT` line;
@@ -34,10 +34,15 @@ Protocol (one line each):
   * `VRAM [mib]` -> `VRAM k=v ...`; `QUIT` ends the engine.
   * expert index (`--expert-index DIR`, INFO expert_index=1): `route=NAME` on a GEN or GENT writes DIR/NAME.route before
     its DONE (read_route: the prompt's routing and the decode's apart); `keep=0` leaves no conversation and teaches the
-    tier nothing. `PLACE <name> [top=K] [max=N] [step=N] [hot=V]`, between requests, moves DIR/<name>.want's experts into the
-    VRAM tier: `PLACING <name> planned=N` as its steps begin (a STOP before it is dropped, as before RESUME), then
-    `PLACE <name> wanted=N kept=N planned=N moved=N noplace=N steps=N bytes=N ms=X stopped=0|1`, or ERR; a STOP or
-    the next line ends it between its steps.
+    tier nothing (refused on a BGEN, and `fork=1` dropped there: the server sends them alone, on GEN or SGEN).
+    `PLACE <name> [top=K] [max=N] [step=N] [hot=V]`, between requests and not while batch slots decode, moves
+    DIR/<name>.want's experts into the VRAM tier: `PLACING <name> planned=N` as its steps begin (a STOP before it is
+    dropped, as before RESUME), then `PLACE <name> wanted=N kept=N planned=N moved=N noplace=N steps=N bytes=N ms=X
+    stopped=0|1`, or ERR; a STOP or the next line ends it between its steps.
+  * `TRACE` -> `TRACE path=<file>` with a flight recorder dump (`--trace-ring`), or `TRACE ERR <why>` (a dump
+    is being written, the recorder is off, the dump did not finish).  At any time, also while a request decodes;
+    one TRACE at a time, one that comes while a dump has not finished is dropped.  A long decode gap
+    (`--trace-gap-ms MS`) dumps the recorder on its own too, at most once a minute.
   * `ENC <image> <out> [<image> <out> ...]` (--vision): one `ENC OK <n> <nx> <ny> <ms>` per image, or `ENC ERR`;
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
@@ -139,7 +144,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "ENC ", "VIDEO ",
+                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "ENC ", "VIDEO ",
                   "PLACE ", "PLACING ") + CONSOLE_LINES
 
 # --expert-index's files (docs/configuration/expert-index.md): `BRTE`, then version 1, layers, experts, flags and parts
@@ -545,6 +550,7 @@ class ProcessEngine:
         # stdout is pumped on a thread so requests can wait with a timeout
         self.lines: queue.Queue = queue.Queue()
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
+        self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
         asked = next((int(v) for v in (flag_value(args, k) for k in ("--batch", "--slots")) if v), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
@@ -570,11 +576,13 @@ class ProcessEngine:
         # admission state outlives engine processes: restart() re-runs this while requests wait on it
         if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
+            self.admitting = 0
             self.wait_lens: list[list[int]] = []        # their prompt lengths
             self.ctl_epoch = 0                          # times ctl was taken
             self.ctl = threading.Lock()                 # one admission or solo request at a time
             self.admission = AdmissionQueue()           # requests waiting for a free slot
             self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
+            self.trace_lock = threading.Lock()          # one TRACE command at a time, across a restart
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
@@ -613,7 +621,7 @@ class ProcessEngine:
 
     def _pump(self):
         proc, lines, log = self.proc, self.lines, self.log   # a restart replaces all three
-        slot_q, prompt_q = self.slot_q, self.prompt_q
+        slot_q, prompt_q, trace_q = self.slot_q, self.prompt_q, self.trace_q
         line = None
         try:
             for line in proc.stdout:
@@ -632,6 +640,10 @@ class ProcessEngine:
                 if line.startswith("CONV "):                # the conversation cache's figures; never a reply line
                     if self.proc is proc:
                         self.conversation = {**self.conversation, **conversation_facts(line)}
+                    continue
+                if line.startswith("TRACE "):               # the flight recorder's answer; never a reply line
+                    if self.proc is proc:
+                        trace_q.put(line)
                     continue
                 if line.startswith(FATAL_PREFIXES):         # before batch routing
                     if self.proc is proc:
@@ -668,6 +680,7 @@ class ProcessEngine:
                     self.last_err = line[4:].strip()
             lines.put(None)
             prompt_q.put(None)
+            trace_q.put(None)
             for q in slot_q:
                 q.put(None)
 
@@ -736,8 +749,13 @@ class ProcessEngine:
         if proc is None:
             proc = getattr(self, "_reaped", None)        # a reaped child keeps its exit status
         rc = proc.poll() if proc is not None else None
+        if rc is None and proc is not None and getattr(self, "ended", False):
+            try:                                         # its output closed: the exit status follows at once
+                rc = proc.wait(timeout=2)
+            except (subprocess.TimeoutExpired, AttributeError):
+                pass
         status = self._format_exit_status(rc)
-        if rc is not None and rc >= 0 and self.last_err:  # its last stdout words
+        if (rc is None or rc >= 0) and self.last_err:    # its last stdout words
             return f"{status} after it reported: {self.last_err}"
         raw_lines = [unstamp(x) for x in tail.splitlines()]
         err_idx = next((i for i in range(len(raw_lines) - 1, -1, -1)
@@ -942,27 +960,51 @@ class ProcessEngine:
         in the index directory and move its experts into the VRAM tier between requests, in steps (`top` per layer,
         at most `most`, `step` at a time; an expert in VRAM gives up its slot while its routing count is under `hot`,
         infinity for any). stop_place(), or `cancel` set, sends STOP, which ends it after the step in flight (sent
-        again at PLACING when it came first). The PLACE line's facts. Caller holds the service FIFO.
+        again at PLACING when it came first). The PLACE line's facts. Caller holds the service FIFO, or with --batch
+        the draft turn: there it runs only while no slot runs and nothing waits, holding the control lines to its
+        reply, and None says it cannot run now.
         ValueError: no index, a `hot` that is not a count, or the engine's refusal."""
         if hot is not None and (isinstance(hot, bool) or not isinstance(hot, (int, float)) or not hot >= 0):
             raise ValueError("PLACE: hot is a count of at least 0")
         if not self.index_dir:
             raise ValueError("PLACE: the engine runs without --expert-index")
-        if getattr(self, "batch", 0):
-            raise ValueError("PLACE: not with parallel slots")
         if not self.alive():
             raise EngineDied("the engine is not running")
+        if not getattr(self, "batch", 0):
+            return self._place(want, cancel, top, most, step, timeout, hot)
+        if not self.ctl.acquire(blocking=False):
+            return None
+        try:
+            with self.slot_cv:
+                if any(self.slot_busy) or self.waiting or len(self.admission) or getattr(self, "starting", False):
+                    return None
+            return self._place(want, cancel, top, most, step, timeout, hot)
+        finally:
+            self.ctl.release()
+            with self.slot_cv:
+                self.slot_cv.notify_all()
+
+    def _place(self, want: dict, cancel, top, most, step, timeout, hot) -> dict | None:
+        """place's want file, PLACE line and reply; None, with nothing sent, when a request began waiting for the
+        control lines (--batch)."""
         name = f"p{os.getpid()}_{next(self._place_seq)}"
         # the engine sums a want's parts: one part of their sum says the same
         counts: dict = {}
         for part in want["parts"] if "parts" in want else [{"count": want["count"]}]:
             for i, c in part["count"].items():
                 counts[i] = counts.get(i, 0.0) + c
-        write_want(Path(self.index_dir) / f"{name}.want", want["layers"], want["experts"], counts)
+        want_path = Path(self.index_dir) / f"{name}.want"
+        write_want(want_path, want["layers"], want["experts"], counts)
         settings = "".join(f" {k}={int(v)}" for k, v in (("top", top), ("max", most), ("step", step)) if v is not None)
         if hot is not None:
             settings += " hot=inf" if hot == float("inf") else f" hot={float(hot):g}"
         with self.wlock:
+            if getattr(self, "batch", 0) and self.waiting:   # it goes first (stop_place found nothing to stop)
+                try:
+                    want_path.unlink()
+                except OSError:
+                    pass
+                return None
             try:
                 self.proc.stdin.write(f"PLACE {name}{settings}\n")
                 self.proc.stdin.flush()
@@ -1001,9 +1043,45 @@ class ProcessEngine:
             with self.wlock:
                 self._place_on = False
             try:
-                (Path(self.index_dir) / f"{name}.want").unlink()
+                want_path.unlink()
             except OSError:
                 pass
+
+    def trace(self, timeout: float = 15.0) -> dict:
+        """TRACE: a flight recorder dump (--trace-ring), {"path": the file}. Asked any time, also while a request
+        decodes: the line goes over stdin like STOP and the pump takes the answer to trace_q, so neither the
+        service FIFO nor the control lines are waited for. One at a time. The engine's refusal (the recorder is
+        off, a dump is being written, the dump did not finish) comes back as its ValueError; TimeoutError when
+        it did not answer in time. Stale answers are drained before the send, but an earlier call that timed out
+        can still have its dump finish during this one: the engine drops a TRACE while one is outstanding, so this
+        call then returns that earlier dump's path - a fresh dump all the same."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        with self.trace_lock:
+            q = self.trace_q   # one queue serves the whole call: the None a restart's old pump puts reaches this
+                               # waiter through the queue it took before the send (EngineDied, not a timeout)
+            while True:                                   # an earlier call's late answer is not this one's
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            self._send("TRACE")
+            deadline = time.monotonic() + timeout
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("the engine did not answer the TRACE command")
+                try:
+                    line = q.get(timeout=left)
+                except queue.Empty:
+                    raise TimeoutError("the engine did not answer the TRACE command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("TRACE ERR"):
+                    raise ValueError(line[len("TRACE ERR"):].strip() or "the engine refused the trace dump")
+                if line.startswith("TRACE path="):
+                    return {"path": line[len("TRACE path="):]}
 
     ENC_TIMEOUT_S = 300.0
 
@@ -1067,7 +1145,7 @@ class ProcessEngine:
             return got
         finally:
             if have_ctl:
-                self.ctl.release()
+                self._release_control()
 
     @staticmethod
     def sampling_keys(sampling: dict) -> str:
@@ -1441,11 +1519,13 @@ class ProcessEngine:
         (optional trailing accepted, offered, windows; without them they are unknown, never an earlier run's)."""
         if len(f) < 5 or not isinstance(self.last, dict):
             return
-        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows")}
+        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded")}
         counts = {"drafts_accepted": int(f[5]), "drafts_offered": int(f[6])} \
             if len(f) >= 7 and f[5].isdigit() and f[6].isdigit() else {}
         if len(f) >= 8 and f[7].isdigit():
             counts["windows"] = int(f[7])
+        if len(f) >= 11 and all(x.isdigit() for x in f[8:11]):   # the request's expert lookups (none counted: all zero)
+            counts.update(hits=int(f[8]), lookups=int(f[9]), offloaded=int(f[10]))
         self.last = {**prev, **counts, "finish": f[3], "decode_ms": float(f[4]),
                      "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
 
@@ -1515,7 +1595,9 @@ class ProcessEngine:
             self.waiting += 1
             self.wait_lens.append(entry)
         self.stop_draft()                               # a draft holding the control lines gives way
+        self.stop_place()                               # and so does a placement
         beat = time.monotonic()
+        acquired = False
         try:
             while True:
                 if not self.alive() and not getattr(self, "starting", False):
@@ -1524,9 +1606,13 @@ class ProcessEngine:
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
                 if turn and self.ctl.acquire(timeout=0.5):
-                    if self.alive():
+                    # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
+                    with self.slot_cv:
+                        shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+                    if self.alive() and not shorter:
+                        acquired = True
                         break
-                    self.ctl.release()                  # died or restarting while acquiring: not this request's engine
+                    self.ctl.release()                  # died or restarting while acquiring, or a shorter one goes first
                     turn = False
                 if not turn:
                     with self.slot_cv:
@@ -1541,22 +1627,32 @@ class ProcessEngine:
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
-        with self.slot_cv:
-            self.ctl_epoch += 1
-            self.slot_cv.notify_all()
+                if acquired:
+                    self.admitting = getattr(self, "admitting", 0) + 1
+                    self.ctl_epoch += 1
+                    self.slot_cv.notify_all()
         return True
+
+    def _release_control(self):
+        with self.slot_cv:
+            self.admitting = max(0, getattr(self, "admitting", 0) - 1)
+            self.slot_cv.notify_all()
+        self.ctl.release()
 
     SOLO_AGAIN_MAX = 2      # times a request alone in a slot returns to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... and only with this many tokens still allowed
 
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
-        """Whether a request alone in a slot should go back to the solo path (needs INFO slot_cache=1)."""
+        """Whether a request alone in a slot should go back to the solo path (needs INFO slot_cache=1; never on a
+        continuous engine, whose lone slot runs the solo window where it is)."""
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or
+                not (self.info or {}).get("slot_cache") or (self.info or {}).get("continuous") or
                 ((self.info or {}).get("slot0_solo") and not (self.info or {}).get("solo_any_slot"))):
             return False
         with self.slot_cv:
-            return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
+            return (sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
+                    and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
+                    and not getattr(self.admission, "room", None))
 
     def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
         """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it
@@ -1569,7 +1665,9 @@ class ProcessEngine:
         """--batch: run solo (GEN) while alone, move to a batch slot (BGEN) when others arrive, and return to solo
         when left alone. Prompt reads and admissions take the control lines one at a time; a long read may give way
         to a much shorter waiting one (BYIELD). An early-leaving consumer is STOPped/BSTOPped and drained. The prompt
-        goes to the engine once, as a text it tokenizes or as ids, and every run of the request names it by handle."""
+        goes to the engine once, as a text it tokenizes or as ids, and every run of the request names it by handle.
+        A fork or a route= request runs solo when alone on a continuous engine too; a fork that a waiting request
+        stops ends there instead of moving into a slot."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress = None
@@ -1591,6 +1689,11 @@ class ProcessEngine:
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon):
         keys = self.sampling_keys(sampling or {})
+        # fork=1 and the expert index's route= act only on a request alone in a slot (SGEN), never on an admission:
+        # such a request takes the solo path on a continuous engine too, and a fork ends where a waiting request
+        # would move it into a slot
+        fork = " fork=1" in keys
+        solo_keys = fork or (bool(self.index_dir) and " route=" in keys)
         out: list[int] = []
         pending: list[int] = []
         left = int(max_new)
@@ -1626,12 +1729,19 @@ class ProcessEngine:
 
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
+
+        def solo_kept() -> None:         # a solo run in a slot ended; a fork's leaves the slot where the fork began
+            if fork and solo_slot is not None:
+                self._hold(solo_slot, fork_held)
+                self.slot_used[solo_slot] = time.time()
+            else:
+                self._solo_kept(solo_slot, run_size, out[run0:])
         ok = yield from self._take_control(cancel, size())
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
         slot, slot_gen, gen0, reserved, reserved_gen = None, None, None, None, None
-        solo_slot, run0, run_size, ctl_epoch = None, 0, 0, 0
+        solo_slot, run0, run_size, ctl_epoch, fork_held = None, 0, 0, 0, 0
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         place = self.admission.arrive()   # this request's place in the line for KV room
@@ -1655,7 +1765,10 @@ class ProcessEngine:
                     # would copy its conversation into slot 0 over the one that slot holds) and a lone request is a
                     # batch of one.
                     any_slot = bool(self.info.get("solo_any_slot"))
-                    alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo"))
+                    # a continuous engine runs every request in a slot (a lone one's window is the solo window), but
+                    # for keys only a solo run honours
+                    alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo")) \
+                        and (not self.info.get("continuous") or (solo_keys and any_slot))
                     if alone and left > 1 and any_slot:
                         solo_slot = self.pick_slot(meets(), size(), session)   # the slot holding the longest start, else a free one
                         if solo_slot is None:
@@ -1664,6 +1777,7 @@ class ProcessEngine:
                             self.slot_busy[solo_slot] = True
                             self.claim_slot(solo_slot, session)
                             reserved, reserved_gen = solo_slot, self.gen
+                            fork_held = meets()[solo_slot]      # where a fork's run goes back to
                 if alone and left > 1:
                     if solo_slot is not None:
                         head = f"SGENI {solo_slot} {left}{gen_keys()} {embeddings}" if embeddings else \
@@ -1680,14 +1794,19 @@ class ProcessEngine:
                     def others():       # a request waiting moves this one into a slot, if one can ever hold it
                         with self.slot_cv:
                             return self.waiting > 0
-                    for x in self._control(cancel, pending.append, stop_when=others, stop_soon=stop_soon,
-                                           prompt_len=size()):
+                    def give_way():     # a fork stops for a waiting request while it still reads its prompt too
+                        if self._ctl_started and others():   # (a STOP before the engine began it is dropped)
+                            self._stop_once()
+                    for x in self._control(cancel, pending.append, stop_when=others, idle=give_way if fork else None,
+                                           stop_soon=stop_soon, prompt_len=size()):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
                             yield t
                         if x is None:                       # heartbeat
-                            if (not yield_sent and not out and can_yield() and yields < self.YIELDS_MAX and
+                            if fork:
+                                give_way()                  # (a fork never gives way into a slot)
+                            elif (not yield_sent and not out and can_yield() and yields < self.YIELDS_MAX and
                                     self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
@@ -1710,7 +1829,7 @@ class ProcessEngine:
                         slot, slot_gen, reserved, reserved_gen = reserved, reserved_gen, None, None
                     elif reserved is not None:              # did not give way: release the slot
                         if self.gen == reserved_gen:
-                            self._solo_kept(solo_slot, run_size, out[run0:])
+                            solo_kept()
                             if solo_slot is not None:
                                 note(solo_slot)
                             with self.slot_cv:
@@ -1721,7 +1840,9 @@ class ProcessEngine:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         soft = stop_soon is not None and stop_soon.is_set()
-                        if cancel.is_set() or soft or left <= 0 or finish in ("stop", "length", "error") or (out and out[-1] in self.eos_ids()):
+                        # a fork ends with its solo run: in a slot the engine would drop fork=1
+                        if cancel.is_set() or soft or left <= 0 or finish in ("stop", "length", "error") or (out and out[-1] in self.eos_ids()) \
+                                or fork:
                             self._carry_run(carry, first, last0, True)
                             return
                         self._carry_run(carry, first, last0, False)
@@ -1749,7 +1870,7 @@ class ProcessEngine:
                                     cur_meets = meets()
                                     slot = self.pick_slot(cur_meets, size(), session)
                                     if (ticket is not None and slot is not None
-                                            and self.admission.may_go(ticket, self._resumes(slot, cur_meets, size()))):
+                                            and self.admission.may_go(ticket)):
                                         self.slot_busy[slot] = True
                                         self.claim_slot(slot, session)
                                         slot_gen = self.gen
@@ -1761,6 +1882,7 @@ class ProcessEngine:
                                     if holding:
                                         # never wait for a slot holding the control lines: a read that gave way
                                         # waits in its slot for them, and only its end frees that slot
+                                        self.admitting = max(0, getattr(self, "admitting", 0) - 1)
                                         self.ctl.release()
                                         holding = False
                                         self.slot_cv.notify_all()
@@ -1790,7 +1912,7 @@ class ProcessEngine:
                             note(slot)
                             self._yielded = None
                             yields += 1
-                            self.ctl.release()
+                            self._release_control()
                             holding = False
                             with self.slot_cv:
                                 ctl_epoch = self.ctl_epoch
@@ -1846,7 +1968,7 @@ class ProcessEngine:
                                 self.slot_busy[slot] = False
                                 self.slot_cv.notify_all()
                             slot, slot_gen = None, None
-                            self.ctl.release()
+                            self._release_control()
                             holding = False
                             beat = time.monotonic()
                             while not cancel.is_set():
@@ -1882,9 +2004,10 @@ class ProcessEngine:
                             self.admission.leave(ticket)
                         self.admission.room_leave(place)
                         self.slot_cv.notify_all()
-                self.ctl.release()
+                self._release_control()
                 holding = False
                 if not cont:
+                    self._carry_run(carry, first, last0, True)
                     return
                 notok = bool(self._ctl_result and len(self._ctl_result) > 2 and self._ctl_result[2])
                 gen0 = len(out) if notok else len(out) - 1  # the admission's token, if any; the slot feeds it first
@@ -1980,10 +2103,10 @@ class ProcessEngine:
             except EngineDied:
                 pass
             if holding:
-                self.ctl.release()
+                self._release_control()
             if reserved is not None and self.gen == reserved_gen:
                 if reserved == solo_slot:
-                    self._solo_kept(solo_slot, run_size, out[run0:])
+                    solo_kept()
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_cv.notify_all()
@@ -2019,11 +2142,6 @@ class ProcessEngine:
             return
         self._hold(slot, run_size + len(gen) - 1 if gen else 0)
         self.slot_used[slot] = time.time()
-
-    @staticmethod
-    def _resumes(slot: int, meet: list[int], size: int) -> bool:
-        """Whether `slot` holds the start of a prompt of `size` tokens (`meet`: what each slot covers of it)."""
-        return 0 < meet[slot] < size
 
     def _hold_prompt(self, ids, embeddings):
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).
@@ -2096,13 +2214,18 @@ class ProcessEngine:
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
         slot (the longest held prefix, else an empty one, then the least recently used), then the session's other
         own slot, and only then another session's: that owner lost its conversation.  None when none is free.
+        A prompt continues a slot's conversation only when it covers everything that slot holds: one that shares a
+        head with a longer idle conversation saves a few tokens and would cost that conversation its K/V.
         Read-only: `claim_slot` records the choice."""
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
 
         def held_prefix(b):
-            return meet[b] if 0 < meet[b] < size else 0
+            # all of what the slot holds, or nothing: a prompt that shares a head with a longer idle conversation would
+            # read a few tokens less and cost that conversation its K/V, so the slot holding nothing goes first
+            m = meet[b]
+            return m if 0 < m < size and m >= self.slot_held[b] else 0
 
         def best(pool: list[int]) -> int:
             top = max(pool, key=held_prefix)
@@ -2111,7 +2234,7 @@ class ProcessEngine:
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         if mine:
             top = best(mine)
-            if held_prefix(top) > 0:
+            if held_prefix(top) > 0 or self.slot_held[top] == 0:
                 return top
         unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if unowned:
@@ -2139,15 +2262,22 @@ class ProcessEngine:
         """Read a draft (a chat whose last message is still being written) into the conversation and generate nothing:
         `GENT 0 draft=1`, the engine holding back the unfinished last word. In --batch, only while no slot runs and
         nothing waits, as `SGENT` on the session's slot, else on a slot no session owns. None when it cannot run now;
-        else its DONE's figures (done_fields). `cancel` or stop_draft() stops it at once. `route` (solo engines with
-        the expert index): the read writes what it routed to the index directory's NAME.route."""
+        else its DONE's figures (done_fields). `cancel` or stop_draft() stops it at once. `route` (with the expert
+        index): the read writes what it routed to the index directory's NAME.route."""
         if not self.alive() or not self.info.get("text_prompt") or not self.can_stop:
             return None
+        keys = " draft=1"
+        if route is not None and self.index_dir and ROUTE_NAME.fullmatch(route):
+            keys += f" route={route}"
         if not getattr(self, "batch", 0):
-            keys = " draft=1"
-            if route is not None and self.index_dir and ROUTE_NAME.fullmatch(route):
-                keys += f" route={route}"
             return self._read_ahead(prompt, cancel, None, keys=keys)
+        return self._slot_read(prompt, cancel, session, keys)
+
+    def _slot_read(self, prompt: PromptText, cancel, session, keys: str, max_new: int = 0,
+                   keep: bool = True) -> dict | None:
+        """--batch: _read_ahead alone in a slot (SGENT), only while no slot runs and nothing waits or is admitted: the
+        session's slot, else one no session owns. None when it cannot run now. `keep` False: the read leaves the slot
+        holding nothing (keep=0)."""
         if not self.info.get("solo_any_slot") or not self.ctl.acquire(blocking=False):
             return None
         try:
@@ -2158,7 +2288,7 @@ class ProcessEngine:
                 if mine:
                     slot = max(mine, key=lambda b: self.slot_used[b])
                 elif all(b in self.slot_owner for b in self.slot_order):
-                    return None                         # a draft never takes another session's conversation
+                    return None                         # a read never takes another session's conversation
                 else:
                     slot = self.pick_slot([0] * self.batch, 1, session)   # (an unowned one: every slot is free)
                 self.slot_busy[slot] = True
@@ -2166,12 +2296,12 @@ class ProcessEngine:
                 born = self.gen
             out, answered = None, False
             try:
-                out = self._read_ahead(prompt, cancel, slot)
+                out = self._read_ahead(prompt, cancel, slot, keys=keys, max_new=max_new)
                 answered = True
             finally:
                 with self.slot_cv:
                     if self.gen == born and (out is not None or not answered):   # (None: nothing was sent)
-                        self._hold(slot, out.get("reused", 0) + out.get("prompt_read", 0) if out else 0)
+                        self._hold(slot, out.get("reused", 0) + out.get("prompt_read", 0) if out and keep else 0)
                         self.slot_used[slot] = time.time()
                     self.slot_busy[slot] = False
                     self.slot_cv.notify_all()
@@ -2190,12 +2320,16 @@ class ProcessEngine:
 
     def index_read(self, prompt: PromptText, cancel, route: str, max_new: int = 0) -> dict | None:
         """The expert index's read of a text: `GENT max_new keep=0 route=NAME`, which leaves no conversation and
-        writes the routing to the index directory's NAME.route. Solo engines only; None when it cannot run now, else
-        its DONE's figures. `cancel` or stop_draft() stops it at once."""
-        if not self.alive() or not self.index_dir or getattr(self, "batch", 0) or not self.info.get("text_prompt") \
-                or not self.can_stop or not ROUTE_NAME.fullmatch(route):
+        writes the routing to the index directory's NAME.route. In --batch, as `SGENT` on a slot no session owns, only
+        while no slot runs and nothing waits. None when it cannot run now, else its DONE's figures. `cancel` or
+        stop_draft() stops it at once."""
+        if not self.alive() or not self.index_dir or not self.info.get("text_prompt") or not self.can_stop \
+                or not ROUTE_NAME.fullmatch(route):
             return None
-        return self._read_ahead(prompt, cancel, None, keys=f" keep=0 route={route}", max_new=max_new)
+        keys = f" keep=0 route={route}"
+        if not getattr(self, "batch", 0):
+            return self._read_ahead(prompt, cancel, None, keys=keys, max_new=max_new)
+        return self._slot_read(prompt, cancel, None, keys, max_new, keep=False)
 
     def _read_ahead(self, prompt: PromptText, cancel, slot: int | None, keys: str = " draft=1",
                     max_new: int = 0) -> dict | None:

@@ -34,7 +34,7 @@ size_t keeps(const std::vector<std::string>& pieces, size_t floor) {
 }
 }  // namespace
 
-int main() {
+int run_prompt_parts_test() {
     // Qwen: the turn token opens every turn, the reply's too
     std::vector<int64_t> chat;
     turn(chat, kSystem, 3000);

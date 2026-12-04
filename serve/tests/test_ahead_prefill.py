@@ -198,7 +198,9 @@ class AheadPrefillServer(unittest.TestCase):
 
     def test_unknown_routes_are_unchanged(self):
         status, body = self.post("/v1/ahead/other", {"model": "basalt", "messages": []})
-        self.assertEqual((status, body), (404, {"error": {"message": "not found"}}))
+        self.assertEqual((status, body), (404, {"error": {"type": "invalid_request_error", "param": None,
+                                                          "code": "unknown_url",
+                                                          "message": "Invalid URL (POST /v1/ahead/other)"}}))
 
     def test_an_engine_without_reads_answers_skipped(self):
         self.engine.read_ahead = None
@@ -565,14 +567,15 @@ while True:
 
 
 class ProcessDraft(unittest.TestCase):
-    def engine(self, d: str, mode: str) -> tuple[ProcessEngine, Path]:
+    def engine(self, d: str, mode: str, index: bool = False) -> tuple[ProcessEngine, Path]:
         script = Path(d) / "fake_engine.py"
         script.write_text(FAKE, encoding="utf-8")
         seen = Path(d) / "seen.bin"
         real = subprocess.Popen
         with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real(
                 [sys.executable, str(script), str(seen), mode], **kw)):
-            engine = ProcessEngine("basalt", [])
+            # `index`: the server's side of --expert-index (the fake takes no flags)
+            engine = ProcessEngine("basalt", ["--expert-index", str(Path(d) / "idx")] if index else [])
         self.addCleanup(engine.close)
         return engine, seen
 
@@ -720,6 +723,43 @@ class ProcessDraft(unittest.TestCase):
             raw = seen.read_bytes()
         self.assertIn(b"|STOP\n", raw)
         self.assertEqual(out["finish"], "cancel")
+
+    def test_batch_a_draft_reports_its_routing_alone_in_its_slot(self):
+        prompt = PromptText(ByteTokenizer(), "<|im_start|>user\nhello")
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d, "batch", index=True)
+            self.assertIsNotNone(engine.read_ahead(prompt, threading.Event(), "s", route="d1"))
+            engine.close()
+            raw = seen.read_bytes()
+        self.assertIn(f"SGENT 0 0 draft=1 route=d1 {len(prompt.text.encode())}\n".encode(), raw)
+
+    def test_batch_an_index_read_takes_a_slot_no_session_owns_only_while_idle(self):
+        prompt = PromptText(ByteTokenizer(), "<|im_start|>user\nhello")
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d, "batch", index=True)
+            with engine.slot_cv:
+                engine.slot_owner.update({0: "a"})
+                engine.slot_held[1] = 7
+            self.assertEqual(engine.index_read(prompt, threading.Event(), "x1")["finish"], "stop")
+            # keep=0 leaves the slot holding nothing, and no session takes it
+            self.assertEqual((engine.slot_owner, engine.slot_held[1], any(engine.slot_busy)), ({0: "a"}, 0, False))
+            with engine.slot_cv:
+                engine.slot_owner[1] = "b"
+            self.assertIsNone(engine.index_read(prompt, threading.Event(), "x2"))    # never a session's slot
+            with engine.slot_cv:
+                del engine.slot_owner[1]
+                engine.slot_busy[0] = True
+            self.assertIsNone(engine.index_read(prompt, threading.Event(), "x3"))    # a slot runs a request
+            with engine.slot_cv:
+                engine.slot_busy[0] = False
+                engine.waiting = 1
+            self.assertIsNone(engine.index_read(prompt, threading.Event(), "x4"))    # a request waits
+            with engine.slot_cv:
+                engine.waiting = 0
+            engine.close()
+            raw = seen.read_bytes()
+        self.assertIn(f"SGENT 1 0 keep=0 route=x1 {len(prompt.text.encode())}\n".encode(), raw)
+        self.assertEqual(raw.count(b"SGENT"), 1)
 
 
 if __name__ == "__main__":

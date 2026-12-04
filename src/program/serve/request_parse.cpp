@@ -160,15 +160,15 @@ Flow Request::parse() {
         return Flow::next;
     }
     // fork=1 is a request to leave the conversation untouched, not a condition of the reply: where it cannot be
-    // done (a model without it, a slot that decodes on in the batch) the request runs as any other
-    if (req_fork && (!fork_on() || runtime_.o.batch > 0)) {
+    // done (a model without it, a batch admission) the request runs as any other
+    if (req_fork && (!fork_on() || runtime_.admit_slot >= 0)) {
         basalt::log::info("basalt serve", "fork=1 is not available here: the request moves the conversation on");
         req_fork = false;
     }
     const char* ibad = nullptr;
     if ((!req_route.empty() || !req_keep) && !index_on()) ibad = "route, keep: start the engine with --expert-index";
     else if (!req_route.empty() && !basalt::core::route_name_ok(req_route)) ibad = "route: 1 to 64 of A-Z a-z 0-9 _ -";
-    else if (!req_keep && runtime_.o.batch > 0) ibad = "keep=0: not with --batch";
+    else if (!req_keep && runtime_.admit_slot >= 0) ibad = "keep=0: not in a batch admission";
     if (ibad != nullptr) {
         std::printf("ERR %s\n", ibad);
         return Flow::next;
@@ -176,8 +176,9 @@ Flow Request::parse() {
 
     if (req_bias_present) {
         std::string bias_error;
-        if (runtime_.o.batch > 0) bias_error = "continuous batching is not supported";
-        const bool ok = runtime_.o.batch <= 0 && basalt::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
+        const bool slots_ok = runtime_.o.batch <= 0 || runtime_.slot_logit_bias();
+        if (!slots_ok) bias_error = "continuous batching is not supported";
+        const bool ok = slots_ok && basalt::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
         if (!ok) { std::printf("ERR logit_bias: %s\n", bias_error.c_str()); return Flow::next; }
     }
 
@@ -211,7 +212,9 @@ Flow Request::parse() {
                 ids.assign(it->second.ids.begin(), it->second.ids.end());
                 std::vector<int64_t> more;
                 ids_ok = *after != '+' || cli::parse_i64_list(after + 1, more, pe);
-                if (!more.empty()) req_reply = (int64_t) it->second.ids.size();   // what follows the held prompt is the reply so far
+                // what follows the held prompt is the reply so far, unless reply=N says it began earlier (the held
+                // prompt of a pass after a thinking budget holds the reply before the pass)
+                if (!more.empty() && req_reply < 0) req_reply = (int64_t) it->second.ids.size();
                 ids.insert(ids.end(), more.begin(), more.end());
             }
         } else {

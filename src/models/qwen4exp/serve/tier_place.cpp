@@ -1,9 +1,11 @@
-// src/models/qwen4exp/serve/tier_place.cpp - the expert index's placement (PLACE) and its start checks.
+// src/models/qwen4exp/serve/tier_place.cpp - the expert index: a request's routing (route=, keep=), its placement (PLACE) and
+// its start checks.
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_state.hpp"
+#include "qfn_engine.hpp"
 #include "basalt/core/expert_cache.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
@@ -13,7 +15,7 @@ namespace basalt::models::qwen4exp::serve {
 
 // --expert-index: the per-request counts and the directory, on the adaptive tier of one card (a placement's
 // steps are its rounds)
-int QfnRuntime::init_index() {
+int QfnEngine::init_index() {
     if (o.expert_index.empty()) return 0;
     if (drive.d.usage.empty() || host_res.empty() || !adapt_fast || peer_excl || !xpeers.empty()) {
         basalt::log::error("basalt serve", "--expert-index needs the adaptive tier on the main card (--adapt-every "
@@ -37,12 +39,13 @@ int QfnRuntime::init_index() {
 // placement, with every step taken complete (the residency table is whole after each). A resident expert gives up
 // its slot only while its routing count is under V, the least routed first. "PLACING <name> planned=N" opens the
 // steps, as RESUME opens a request: a STOP sent before it is dropped
-void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
+void QfnEngine::place_command(const std::string& cmd, const std::function<bool()>& give_way, std::string& e) {
     const auto t0 = Clock::now();
     if (drive.d.tally.empty()) {
         e = "PLACE: start the engine with --expert-index";
         return;
     }
+    index_give_back();   // the plan below reads the routing counts a request that ended early may still hold
     std::istringstream in(cmd.size() > 5 ? cmd.substr(5) : std::string());
     std::string name;
     in >> name;
@@ -76,7 +79,6 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
     std::vector<float> w((size_t) (g.n_layers * g.n_expert), 0.0f);
     for (const auto& part : want.parts)
         for (size_t i = 0; i < w.size(); ++i) w[i] += part.count[i];
-    stop_req.store(false);   // a STOP that came before the placement was for a request
     if (!settle_tiers("PLACE", e)) return;
     // the plan sees routing, not what earlier placements left: an older want's experts are victims like any other
     std::vector<float> seen = drive.d.usage;
@@ -89,7 +91,7 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
     }
     const basalt::core::PlacePlan plan = basalt::core::place_swaps(g.n_layers, g.n_expert, w, host_res, seen,
                                                                    prof_rank, xq_across, top, hot, most);
-    // the steps begin: a STOP from here on is this placement's (one before it was dropped above)
+    // the steps begin: a STOP from here on is this placement's (the server drops one sent before the command)
     std::printf("PLACING %s planned=%zu\n", name.c_str(), plan.swaps.size());
     std::fflush(stdout);
     const int64_t swapped0 = xq_swapped, noplace0 = xq_noplace;
@@ -99,7 +101,7 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
     bool stopped = false;
     std::vector<std::pair<int32_t, int32_t>> moved, evicted;
     for (size_t at = 0; at < plan.swaps.size();) {
-        if (halted() || input_waiting()) {
+        if (give_way && give_way()) {
             stopped = true;
             break;
         }
@@ -151,6 +153,60 @@ void QfnRuntime::place_command(const std::string& cmd, std::string& e) {
     std::printf("PLACE %s wanted=%lld kept=%lld planned=%zu moved=%lld noplace=%lld steps=%lld bytes=%llu ms=%.1f "
                 "stopped=%d\n", name.c_str(), (long long) plan.wanted, (long long) plan.kept, plan.swaps.size(), n_moved,
                 n_noplace, (long long) steps, (unsigned long long) bytes, ms, stopped ? 1 : 0);
+}
+
+void QfnEngine::index_give_back() {
+    if (!index_keep && usage_kept.size() == drive.d.usage.size()) drive.d.usage.swap(usage_kept);
+    index_keep = true;
+    index_route = false;
+}
+
+// --expert-index, before the request's prompt is read: its windows count from here; keep=0 keeps the routing counts to
+// give back at its end
+void QfnEngine::index_begin(bool route, bool keep) {
+    index_give_back();   // a keep=0 request that ended before its index_end (an error)
+    std::fill(drive.d.tally.begin(), drive.d.tally.end(), 0.0f);
+    index_route = route;
+    index_keep = keep;
+    route_prompt.clear();
+    tally_at_decode.clear();
+    if (!keep) usage_kept = drive.d.usage;
+    else place_prior.clear();   // this request's routing decides from here
+}
+
+// --expert-index, before DONE: route= writes the prompt's routing (the batched read's counts and the windows before
+// the decode's first) and the decode's apart; keep=0 gives the routing counts back
+void QfnEngine::index_end(const std::string& route, uint32_t flags) {
+    index_give_back();
+    if (route.empty() || drive.d.tally.empty()) return;
+    const std::vector<float>& tally = drive.d.tally;
+    const size_t n = tally.size();
+    const std::vector<float>& before = tally_at_decode.size() == n ? tally_at_decode : tally;
+    basalt::core::RouteVector v;
+    v.flags = flags;
+    v.parts.resize(2);
+    v.parts[0].count.assign(n, 0.0f);
+    v.parts[1].count.assign(n, 0.0f);
+    for (size_t i = 0; i < n; ++i) {
+        v.parts[0].count[i] = (i < route_prompt.size() ? route_prompt[i] : 0.0f) + before[i];
+        v.parts[1].count[i] = tally[i] - before[i];
+    }
+    // a part's rows: its busiest layer's routed entries over the router's picks per token
+    const int64_t L = g.n_layers, E = g.n_expert;
+    for (auto& part : v.parts) {
+        double most = 0.0;
+        for (int64_t l = 0; l < L; ++l) {
+            double s = 0.0;
+            for (int64_t x = 0; x < E; ++x) s += part.count[(size_t) (l * E + x)];
+            most = std::max(most, s);
+        }
+        part.rows = (uint64_t) std::llround(most / (double) std::max<int64_t>(1, g.n_expert_used));
+    }
+    std::string e;
+    const std::string path = (std::filesystem::path(o.expert_index) / (route + ".route")).string();
+    if (!basalt::core::write_route_vector(path, L, E, v, e)) basalt::log::warn("basalt serve", "%s", e.c_str());
+    route_prompt.clear();
+    tally_at_decode.clear();
 }
 
 }  // namespace basalt::models::qwen4exp::serve

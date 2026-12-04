@@ -48,8 +48,11 @@ left to read.
 - **A side request on a draft.** A chat request with `"fork": true` reads on from its conversation and leaves it as
   it found it: it takes no checkpoint, and when it ends or is stopped the engine mounts the state it started from. A
   client that asks the model about a draft (which files will this message need?) sends it, so the next draft and the
-  message itself continue the draft's read, also when the cache had no place for the draft's checkpoints. Flash-Next,
-  without `--parallel`; elsewhere the field is ignored and the request moves the conversation on.
+  message itself continue the draft's read, also when the cache had no place for the draft's checkpoints. Flash-Next;
+  elsewhere the field is ignored and the request moves the conversation on. With batch slots, as Flash-Next serves, a
+  fork runs alone in a slot (the one a request of its session would take) when no slot is busy and no request waits. A
+  request that starts waiting stops it, and the fork's reply ends there. A fork that finds a slot busy runs beside it
+  as any request does, and moves the conversation on.
 
 ```sh
 curl -s localhost:8080/v1/ahead/prefill -H 'Content-Type: application/json' -H 'x-session-id: chat-42' \
@@ -57,7 +60,7 @@ curl -s localhost:8080/v1/ahead/prefill -H 'Content-Type: application/json' -H '
 ```
 
 With the [expert index](expert-index.md) on, a draft that carries the project header (`x-basalt-project`) from a
-project the engine is not working on also places that project's experts after its read, in the same turn; the reply
-then has `"placement"`.
+project the engine is not working on also places that project's experts after its read, in the same turn (with batch
+slots, only while no slot is busy and no request waits); the reply then has `"placement"`.
 
 `/props` lists `"ahead_prefill"` in `basalt.capabilities` ([detecting Basalt](sampling.md#detecting-basalt)).

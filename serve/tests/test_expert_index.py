@@ -102,7 +102,8 @@ FAKE = r'''
 import os, queue, shutil, sys, threading, time
 index = sys.argv[sys.argv.index("--expert-index") + 1]
 os.makedirs(index, exist_ok=True)
-print("INFO engine=fake context=4096 expert_index=1", flush=True)
+print("INFO engine=fake context=4096 expert_index=1" + (" text_prompt=1 batch_slots=2 slot_cache=1 slot0_solo=1 "
+      "solo_any_slot=1 continuous=1" if "--batch" in sys.argv else ""), flush=True)
 print("READY 4096 stop", flush=True)
 log = open(sys.argv[-1], "a")
 lines = queue.Queue()
@@ -142,9 +143,9 @@ while True:
 
 
 class Place(unittest.TestCase):
-    def engine(self) -> tuple[ProcessEngine, Path, Path]:
+    def engine(self, batch: bool = False) -> tuple[ProcessEngine, Path, Path]:
         """A ProcessEngine on the fake engine, in a directory removed after the engine closed (Windows holds its log
-        open until then)."""
+        open until then). `batch`: the fake says it has two slots, as Flash-Next serves."""
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
         script = d / "fake_engine.py"
@@ -155,7 +156,8 @@ class Place(unittest.TestCase):
                                                                            str(lines)], **kw))
         p.start()
         self.addCleanup(p.stop)
-        engine = ProcessEngine("basalt", ["--expert-index", str(d / "index")], log=str(d / "engine.log"))
+        engine = ProcessEngine("basalt", ["--expert-index", str(d / "index")] + (["--batch", "2"] if batch else []),
+                               log=str(d / "engine.log"))
         self.addCleanup(engine.close)
         return engine, lines, d
 
@@ -219,6 +221,59 @@ class Place(unittest.TestCase):
         engine = ProcessEngine("missing-executable", [], lazy=True)
         with self.assertRaises(ValueError):
             engine.place({"layers": 1, "experts": 2, "count": {0: 1.0}}, threading.Event())
+
+    def test_batch_place_runs_only_while_no_slot_runs_and_nothing_waits(self):
+        engine, lines, d = self.engine(batch=True)
+        self.assertEqual(engine.batch, 2)
+        want = {"layers": 3, "experts": 8, "count": {1: 1.0}}
+        self.assertEqual(engine.place(want, threading.Event())["moved"], 3)
+        self.assertFalse(engine.ctl.locked())
+        with engine.slot_cv:
+            engine.slot_busy[1] = True
+        self.assertIsNone(engine.place(want, threading.Event()))           # a slot decodes
+        with engine.slot_cv:
+            engine.slot_busy[1] = False
+            engine.waiting = 1
+        self.assertIsNone(engine.place(want, threading.Event()))           # a request waits for the lines
+        self.assertIsNone(engine._place(want, threading.Event(), None, None, None, None, None))   # past the check too
+        with engine.slot_cv:
+            engine.waiting = 0
+        with engine.ctl:
+            self.assertIsNone(engine.place(want, threading.Event()))       # the lines are held
+        self.assertEqual(sum(x.startswith("PLACE ") for x in lines.read_text().splitlines()), 1)
+        self.assertEqual(list((d / "index").glob("*.want")), [])           # no want file left behind
+
+    def test_batch_a_request_that_waits_for_the_lines_stops_a_placement(self):
+        engine, lines, d = self.engine(batch=True)
+        out, done = {}, threading.Event()
+
+        def run():
+            out.update(engine.place({"layers": 3, "experts": 8, "count": {1: 1.0}}, threading.Event(), step=1,
+                                    timeout=10))
+            done.set()
+
+        threading.Thread(target=run, daemon=True).start()
+        time.sleep(0.6)                                    # the fake printed PLACING at 0.3 s and waits for a STOP
+        self.assertTrue(engine.ctl.locked())               # the placement holds the control lines
+        gave_up, took = threading.Event(), []
+
+        def wait_turn():
+            for _ in engine._take_control(gave_up, 10):
+                pass
+            took.append(not gave_up.is_set())
+        w = threading.Thread(target=wait_turn)
+        w.start()
+        w.join(5)
+        stopped = not w.is_alive()
+        if not stopped:                                    # (let the waiter and the placement end)
+            gave_up.set()
+            engine.stop_place()
+            w.join(5)
+        self.assertTrue(stopped, "the request waited for the whole placement")
+        self.assertEqual(took, [True])
+        engine._release_control()
+        self.assertTrue(done.wait(5))
+        self.assertEqual(out["stopped"], 1)
 
 
 class Mock(unittest.TestCase):
@@ -607,6 +662,7 @@ SCRIPT = "a reply that runs on for well over sixteen tokens of decode routing"
 
 class IndexServer(unittest.TestCase):
     """The server with the mock engine and an index directory, and a small project on disk."""
+    BATCH = 0                                              # the mock engine's batch slots
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -617,7 +673,7 @@ class IndexServer(unittest.TestCase):
             (self.proj / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.proj / rel).write_text(text)
         self.tok = ByteTokenizer()
-        self.engine = MockEngine(self.tok, SCRIPT, max_context=4096, index_dir=self.tmp / "idx")
+        self.engine = MockEngine(self.tok, SCRIPT, max_context=4096, index_dir=self.tmp / "idx", batch=self.BATCH)
         self.svc = Service(self.engine, self.tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         self.svc.answer_room = 0
         self.addCleanup(self.svc.index.close)
@@ -1037,6 +1093,75 @@ class IndexServer(unittest.TestCase):
             urllib.request.urlopen(req, timeout=10)
         self.assertEqual(e.exception.code, 400)
         e.exception.close()
+
+
+class BatchIndexServer(IndexServer):
+    """The same over a mock engine with batch slots, as Flash-Next serves: a request the index learns from, a fork, a
+    placement and an index read run alone in a slot, and only when nothing else runs."""
+    BATCH = 2
+
+    def wait_running(self):
+        end = time.monotonic() + 5
+        while True:
+            with self.engine.cv:
+                if self.engine.busy:
+                    return
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.005)
+
+    def test_a_request_beside_another_teaches_nothing(self):
+        self.engine.delay = 0.01
+        out = {}
+        first = threading.Thread(target=lambda: out.setdefault(
+            "first", self.chat("what does src/a.cpp do", reasoning_effort="none")))
+        first.start()
+        self.wait_running()
+        status, _ = self.chat("and src/b.cpp", reasoning_effort="none")
+        first.join(30)
+        self.assertEqual((out["first"][0], status), (200, 200))
+        # the first ran alone until the second came, then beside it in the batch: both reports are mixed
+        self.assertEqual(self.engine.alone, [True, False])
+        p = self.svc.index.project(str(self.proj))
+        self.assertEqual(p.learned, 0)
+        self.chat("what does src/a.cpp do", reasoning_effort="none")   # alone from start to end: it teaches
+        self.assertEqual((self.engine.alone[-1], p.learned), (True, 1))
+
+    def test_a_request_that_waits_stops_a_lone_fork(self):
+        self.engine.delay = 0.01
+        out = {}
+        fork = threading.Thread(target=lambda: out.setdefault(
+            "fork", self.chat("which files", fork=True, reasoning_effort="none")))
+        fork.start()
+        self.wait_running()
+        status, body = self.chat("a real request", project=False, reasoning_effort="none")
+        fork.join(30)
+        self.assertEqual((out["fork"][0], status), (200, 200))
+        self.assertEqual(body["choices"][0]["message"]["content"], SCRIPT)
+        cut = out["fork"][1]["choices"][0]["message"]["content"] or ""
+        self.assertTrue(SCRIPT.startswith(cut) and len(cut) < len(SCRIPT), cut)
+        self.assertEqual(self.engine.alone, [True, False])
+
+    def test_idle_work_waits_for_no_request_running(self):
+        self.chat("hello")
+        self.svc.index.current = None
+        with self.engine.cv:
+            self.engine.busy = 1                           # a request decodes in a slot
+        try:
+            status, body = self.call("POST", "/v1/project/open", {"path": str(self.proj)})
+            self.assertEqual((status, body["status"]), (200, "skipped"))
+            self.assertIsNone(self.svc.index_read(self.svc.index_prompt("a.cpp", "int a;", 64), threading.Event(),
+                                                  "x1"))
+        finally:
+            with self.engine.cv:
+                self.engine.busy = 0
+        self.assertEqual(self.call("POST", "/v1/project/open", {"path": str(self.proj)})[1]["status"], "placed")
+        self.assertEqual(self.engine.index_reads, [])
+
+    def test_the_indexer_needs_slots_that_read_alone(self):
+        del self.engine.info["solo_any_slot"]
+        status, body = self.call("POST", "/v1/project/index", {"path": str(self.proj)})
+        self.assertEqual(status, 400)
+        self.assertIn("solo_any_slot", body["error"]["message"])
 
 
 if __name__ == "__main__":
