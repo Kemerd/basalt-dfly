@@ -321,7 +321,19 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
     if (self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens)) {
-        const bool wok = read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
+        // a loan an earlier part or a held read left out goes back before the windows: their graphs and cells may take
+        // the cache's last slots, which the loan holds. A read that generates nothing, or one that reads on in a held
+        // loan, has it come back beside the windows (a lent expert is computed from RAM until it lands); else at once.
+        bool wok = true;
+        if (std::any_of(pf_parts.begin(), pf_parts.end(), [](const PfPart& p) { return !p.lent.empty(); })) {
+            if ((r.whole_at != nullptr || loan_kept) && !r.others && loan_can_return()) {
+                wok = loan_return(e);
+            } else {
+                QfnRead back(*this, nullptr, nullptr, 0);
+                wok = back.finish(e);
+            }
+        }
+        wok = wok && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
         sp.should_stop = nullptr;
         read_no_split_ = false;
         return wok ? 0 : 1;
