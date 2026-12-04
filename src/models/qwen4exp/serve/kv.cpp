@@ -323,10 +323,14 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
             add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         }
     }
-    if (add > room && xcache.segmented()) {
+    // The card can report less freed than the cache gave back (another program on it, or memory the driver holds), so the
+    // shrink goes again for the shortfall, a few times at most and never below the slots a prompt chunk needs.
+    for (int pass = 0; pass < 3 && add > room && xcache.segmented(); ++pass) {
         // whole tail segments: everything from the first one at or past `keep` goes
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
+        if (pass > 0 && xcache.slots_after_shrink(keep) < cache_floor_slots()) break;
+        const int64_t slots_were = xcache.slots();
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
         if (!xcache.shrink(keep, e)) return false;
         const int64_t live = xcache.slots();
@@ -342,6 +346,10 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         // a long prompt's cells take a block of CUDA0's cache: its experts go to the peer; a short request's few
         // are left to the adaptive rounds
         if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
+        if (xcache.slots() == slots_were) break;   // the cache gave nothing more
+        size_t fp = 0, tp = 0;
+        basalt::core::gpu_mem_info(&fp, &tp);
+        room = (int64_t) fp - ((int64_t) o.vram_reserve_mib << 20) - headroom;
     }
     {   // what the shrink freed, against what the grow needs: a cache that cannot give more leaves the request short of room
         size_t fa = 0, ta = 0;
