@@ -9,6 +9,7 @@ Flow Request::execute() {
         ~Scope() { r.solo_out = nullptr; r.solo_busy = false; r.park_keep = -1; }
     } scope{runtime_};
     auto finish_request = [&](Flow flow) -> Flow {
+        index_drop();
         if (flow == Flow::next) {
             runtime_.admit_slot = -1;
             if (!leave_in_slot()) {

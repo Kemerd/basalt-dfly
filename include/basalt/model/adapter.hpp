@@ -159,8 +159,8 @@ struct PrefillRequest {
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read
     const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
-    /// optional: when `stop` ends the read where the session is whole (every row before it committed, as a decode
-    /// leaves it), that position is written here; untouched otherwise
+    /// optional: where the read ended with the session whole (every row before it committed, as a decode leaves it),
+    /// at a stop between windows or at the part's end, when the model can tell; untouched otherwise
     int64_t* whole_at = nullptr;
 };
 

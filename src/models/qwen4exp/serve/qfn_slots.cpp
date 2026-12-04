@@ -382,7 +382,9 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
         q += T;
         if (r.progress) r.progress((int) (q - a));
     }
-    return ver.wait_commit(e);
+    if (!ver.wait_commit(e)) return false;
+    if (r.whole_at != nullptr) *r.whole_at = b;   // a stop that comes after the last window keeps them all
+    return true;
 }
 
 bool QfnEngine::read_finish(int b, std::string& e, bool alone, bool held) {

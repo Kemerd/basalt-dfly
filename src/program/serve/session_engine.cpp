@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -1122,9 +1123,10 @@ private:
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
     Flow prompt_end() override {
-        // a request alone on the engine (no batch round before its reply ends) says whether a reply follows; a read
-        // that gave way (BYIELD) is continued by another request later, so nothing it borrowed stays out
-        if (runtime_.admit_slot < 0 && !rt_.batch_on())
+        // a read (max_new 0), or a request that reads on in the loan one left out, alone on the engine (no batch round
+        // before its reply ends) says whether a reply follows; a read that gave way (BYIELD) is continued by another
+        // request later, so nothing it borrowed stays out
+        if (runtime_.admit_slot < 0 && !rt_.batch_on() && (max_new == 0 || loan_in_))
             rt_.session().end_prompt_alone((cancelled || max_new == 0) && yielded_at < 0);
         else rt_.session().end_prompt();
         return Flow::proceed;
@@ -1132,16 +1134,25 @@ private:
     bool turn_checkpoint_at_last_token() const override { return true; }
     bool index_on() const override { return rt_.session().index_on(); }
     void index_end() override {
+        index_open_ = false;
         if (!rt_.session().index_on()) return;
         using RV = basalt::core::RouteVector;
+        const bool stopped = cancelled || (finish != nullptr && std::strcmp(finish, "cancel") == 0);
         const uint32_t flags = (runtime_.admit_slot >= 0 || runtime_.batch_on() ? RV::kMixed : 0u) |
-                               (!req_keep ? RV::kThrowaway : 0u) | (cancelled ? RV::kStopped : 0u);
+                               (!req_keep ? RV::kThrowaway : 0u) | (stopped ? RV::kStopped : 0u);
         rt_.session().index_end(req_route, flags);
     }
+    void index_drop() override {
+        if (!index_open_) return;
+        index_open_ = false;
+        rt_.session().index_end({}, 0u);   // no route written: keep=0's counts go back
+    }
     bool prompt_begin() override {
+        loan_in_ = rt_.loan_carried();
         index_due_ = false;
         if (!rt_.session().index_on()) return true;
         rt_.session().index_begin(!req_route.empty(), req_keep);
+        index_open_ = true;
         index_due_ = !req_route.empty();
         return true;
     }
@@ -1193,6 +1204,8 @@ private:
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     bool index_due_ = false;   // route=: index_decode before the second decode window
+    bool index_open_ = false;   // index_begin ran and index_end has not
+    bool loan_in_ = false;   // the request started with a loan a held read left out
     size_t next_block_ = 0;
     double live_ms_ = -1e9;
 };
@@ -1472,7 +1485,8 @@ Flow SessionRequest::read_to(int64_t to) {
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
     int yield_slot = runtime_.solo_slot;
     if (yield_slot < 0 && geni && resumed_partial) yield_slot = runtime_.admit_slot;
-    const bool can_yield = yield_slot >= 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr &&
+    // a fork does not give way: its end goes back to where it started, which a parked read would not match
+    const bool can_yield = !req_fork && yield_slot >= 0 && runtime_.o.prompt_cache > 0 && ppl == nullptr &&
                            !rt_.bs[(size_t) yield_slot].active && rt_.session().prefill_yieldable();
     const auto yield_requested = [&] {
         std::lock_guard<std::mutex> lock(runtime_.in_mu);
@@ -1501,9 +1515,10 @@ Flow SessionRequest::read_to(int64_t to) {
                           (long long) at, (long long) n, yielded_slot);
         return Flow::quit;
     };
-    int64_t whole_at = -1;   // a read stopped where the session is whole
+    int64_t whole_at = -1;   // this step's read ended where the session is whole
     bool after_image = false;
     while (at < to) {
+        whole_at = -1;
         const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;
         after_image = image;
         basalt::model::Result r;
@@ -1583,7 +1598,11 @@ Flow SessionRequest::read_to(int64_t to) {
                     if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
-                    if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+                    if (runtime_.halted()) {
+                        if (whole_at >= 0) stopped_at = whole_at;
+                        cancelled = true;
+                        return Flow::quit;
+                    }
                     continue;   // the synchronized chunk already reported its progress
                 }
             }

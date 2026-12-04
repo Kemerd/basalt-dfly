@@ -191,6 +191,8 @@ protected:
     virtual bool index_on() const { return false; }
     /// Before DONE: route= writes the request's routing; keep=0 gives the tier back what it had.
     virtual void index_end() {}
+    /// A request that ends without index_end (an error, a refused read): keep=0's counts go back, nothing is written.
+    virtual void index_drop() {}
     virtual bool admit_draft() { return true; }
     virtual void slot_state_back(int) {}
     virtual bool slot_draft_keep(int) { return true; }

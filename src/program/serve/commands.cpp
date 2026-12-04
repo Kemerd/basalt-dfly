@@ -197,9 +197,14 @@ Flow Runtime::dispatch() {
         // a stopped read's loan: a text request that follows at once reads on in it, and with no line in time it goes
         // back before the idle work below
         if (loan_carried()) {
-            const int r = next_line_within(line, kLoanHoldMs);
-            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
-            got = r == 1;
+            for (;;) {
+                const int r = next_line_within(line, kLoanHoldMs);
+                if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+                got = r == 1;
+                // a held prompt's match touches no tier: the request it is for may still read on in the loan
+                if (!got || (line.rfind("PMATCH ", 0) != 0 && line.rfind("PFREE ", 0) != 0)) break;
+                prompt_command(line);
+            }
             const bool text_request = got && (line.rfind("GEN ", 0) == 0 || line.rfind("SGEN ", 0) == 0);
             if (!text_request && !settle_loan(pe)) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
         }

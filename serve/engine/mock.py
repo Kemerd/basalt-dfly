@@ -166,7 +166,7 @@ class MockEngine:
                     self.cv.wait(timeout=0.05)
                     if cancel.is_set():
                         return
-                solo = solo_keys and self.busy == 0 and len(self.admission) == 1   # (this request's own ticket)
+                solo = solo_keys and max_new > 1 and self.busy == 0 and len(self.admission) == 1   # (this request's own ticket)
                 self.solo_on = solo
                 self.busy += 1
                 self.peak = max(self.peak, self.busy)

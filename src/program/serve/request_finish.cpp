@@ -114,6 +114,20 @@ Flow Request::complete() {
         runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(),
                                              [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() > resume; }),
                               runtime_.checks.end());
+        // a slot keeps its chain only while it holds one of it: its longest checkpoint, mounted
+        if (solo_req && !req_fork && yielded_at < 0 && runtime_.o.prompt_cache > 0)
+            if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
+                if (checkpoint_mount(*c)) {
+                    runtime_.live = c->ids;
+                    runtime_.live_imgs = c->imgs;
+                    runtime_.live_ok = true;
+                } else {
+                    basalt::log::warn("basalt serve", "keep=0: restoring the slot's checkpoint failed (%s); the slot's prefix is dropped",
+                                      runtime_.err.c_str());
+                    runtime_.err.clear();
+                    runtime_.checks.clear();
+                }
+            }
     }
     if (req_fork) fork_end();
     const DoneCounts dc = done_counts();
