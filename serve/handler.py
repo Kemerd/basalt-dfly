@@ -50,7 +50,7 @@ HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool na
 POST_ONLY_PATHS = frozenset({
     "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
     "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
-    "/v1/ahead/prefill", "/v1/project/open",
+    "/v1/ahead/prefill", "/v1/ahead/messages", "/v1/project/open",
 })
 # OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
 # as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
@@ -88,7 +88,7 @@ OWN_PAGE_ROUTES = {
 }
 # the expert index's project header (a body field "project" says the same), and the routes that read it
 PROJECT_HEADER = "x-basalt-project"
-PROJECT_PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/ahead/prefill")
+PROJECT_PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/ahead/prefill", "/v1/ahead/messages")
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
 CAPABILITIES = ["answer_now", "logprobs", "documents", "ahead_prefill"]
@@ -859,6 +859,8 @@ def make_handler(target: Service | Router):
                         self._openai(req)
                     elif path == "/v1/ahead/prefill":
                         self._ahead_prefill(req)
+                    elif path == "/v1/ahead/messages":
+                        self._ahead_prefill(req, messages_api=True)
                     elif path == "/v1/completions":
                         self._completions(req)
                     elif path == "/api/v1/generate" or path == "/api/extra/generate/stream":
@@ -1092,10 +1094,15 @@ def make_handler(target: Service | Router):
             stop_strings(req)                                 # likewise a bad stop
             return messages, tools, kw, force, max_new, include_usage
 
-        def _ahead_prefill(self, req):
+        def _ahead_prefill(self, req, messages_api: bool = False):
             """POST /v1/ahead/prefill: a chat-completions body whose last message is still being typed, read into the
-            conversation ahead of its request. Never queues, loads or swaps a model: busy is "skipped"."""
-            messages, tools, kw, _, _, _ = self._openai_request(req)
+            conversation ahead of its request; POST /v1/ahead/messages (`messages_api`): the same for a /v1/messages
+            body. Never queues, loads or swaps a model: busy is "skipped"."""
+            if messages_api:                                 # rendered as _anthropic renders its request
+                messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+                tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+            else:
+                messages, tools, kw, _, _, _ = self._openai_request(req)
             prompt = self.svc.render_draft(messages, tools, kw)
             cancel = self._client_cancel()
             self.turn = router.join_now(self.svc)

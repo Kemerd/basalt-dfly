@@ -21,7 +21,7 @@ from unittest import mock
 
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
-from serve.frontend import ChatTemplate, openai_to_messages
+from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
 from serve.handler import serve
 from serve.prompt import PromptText
 from serve.frontend import literal_tags
@@ -202,6 +202,21 @@ class AheadPrefillServer(unittest.TestCase):
         self.assertIsNone(typing["index"])
         self.assertEqual([(r["kind"], r["status"], r["tokens"]) for r in typing["recent"]],
                          [("fork", "done", written), ("draft", "done", read["read_tokens"])])
+
+    def test_a_messages_body_is_read_as_its_request_renders(self):
+        body = {"model": "basalt", "max_tokens": 64, "system": "Be brief.",
+                "messages": [{"role": "user", "content": "hi"},
+                             {"role": "assistant", "content": [{"type": "text", "text": "Hello."}]},
+                             {"role": "user", "content": "how do I cou"}]}
+        status, out = self.post("/v1/ahead/messages", body, {"x-claude-code-session-id": "s1"})
+        self.assertEqual((status, out["status"]), (200, "done"))
+        messages, tools, kw = anthropic_to_messages(body, self.svc.anthropic_think_unasked)
+        sent = self.svc.render_draft(messages, tools, kw).text
+        self.assertEqual(self.engine.reads, [sent])
+        self.assertTrue(sent.endswith("how do I cou") and "Be brief." in sent)
+        # a last message in blocks is no draft: the text being typed goes as a string
+        body["messages"][-1] = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x"}]}
+        self.assertEqual(self.post("/v1/ahead/messages", body)[0], 400)
 
     def test_images_and_bad_bodies_are_a_400(self):
         img = [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]

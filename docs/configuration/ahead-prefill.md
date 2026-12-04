@@ -7,6 +7,8 @@ left to read.
 - **Body:** exactly a `/v1/chat/completions` body, checked by the same code, with the same API key and the same
   [session header](../running.md#session-affinity). The last message is the one being written: a user's text, no images
   (a 400). Sampling fields are checked and otherwise ignored; nothing is sampled.
+- **A Messages API client** posts its `/v1/messages` body to `POST /v1/ahead/messages` instead: the same read, with the
+  last message a user's text given as a string. The reply and every rule below are the same.
 - **What is read:** the prompt as the real request renders it (tools, system prompt, reasoning effort and all), cut
   where the draft's text ends. The engine holds back the unfinished last word, and the whitespace before it, since the
   finished message may spell it with other tokens.
