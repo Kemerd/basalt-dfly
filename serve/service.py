@@ -74,6 +74,7 @@ RATE_SAMPLES = 1024         # (time, generated) samples kept per request: the wi
 LOG_FIRST_LINES = 300        # lines /api/logs returns to a client with none
 LOG_MAX_LINES = 500          # ... and its maximum per answer
 REQUESTS_SHOWN = 12        # finished requests /metrics lists
+TYPING_SHOWN = 40          # drafts read ahead and forks /metrics lists
 # the fastest whole request counts only when big enough that fixed costs do not decide it
 BEST_MIN_OUT = 256          # output tokens, for the best decode rate
 BEST_MIN_READ = 4096        # newly read prompt tokens, for the best prefill rate
@@ -178,6 +179,12 @@ class Service:
         # the turn drafts take one at a time: the fifo solo, this with --batch (there the engine's control lines are
         # the requests' turn, and a draft takes them only when nothing waits)
         self.draft_turn = threading.Lock()
+        # typing-time work since the start, for /metrics: the drafts read ahead and the forks (side requests that leave
+        # the conversation as they found it), and the latest of each
+        self.typing = {"drafts": 0, "drafts_read": 0, "drafts_cancelled": 0, "draft_tokens": 0, "draft_ms": 0.0,
+                       "forks": 0, "forks_cut": 0, "fork_tokens": 0}
+        self.typing_recent = collections.deque(maxlen=TYPING_SHOWN)
+        self.typing_lock = threading.Lock()
         # idle work no request asked for (an expert placement, an index read): each one's stop, set by a real request
         self.idle_stops: set[threading.Event] = set()
         # the expert index (the engine's --expert-index): projects, placements and learning; None without it
@@ -1130,12 +1137,14 @@ class Service:
             self._drop_stale_best()
             best = {k: dict(v) for k, v in self.best.items()}
         console = getattr(self.engine, "console", None)
+        typing = self.typing_view()
         return {**({"slots": rows if self.loaded() else []} if include_slots else {}),
                 "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
                 "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
                 **({"expert_index": self.index.metrics()} if self.index is not None else {}),
+                **({"typing": typing} if typing is not None else {}),
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 
@@ -1293,6 +1302,58 @@ class Service:
         return PromptText(self.tok, text[:cut], [(a, min(b, cut)) for a, b in plain if a < cut])
 
     def ahead_prefill(self, prompt: PromptText, cancel, session=None) -> dict:
+        """POST /v1/ahead/prefill's answer for a draft (_read_draft), counted for /metrics."""
+        out = self._read_draft(prompt, cancel, session)
+        self._note_draft(out)
+        return out
+
+    def _note_draft(self, out: dict) -> None:
+        """Count a draft's answer; one that read or was stopped joins the latest."""
+        status = out.get("status")
+        with self.typing_lock:
+            t = self.typing
+            t["drafts"] += 1
+            if status == "done":
+                t["drafts_read"] += 1
+                t["draft_tokens"] += int(out.get("read_tokens") or 0)
+                t["draft_ms"] += float(out.get("ms") or 0.0)
+            elif status == "cancelled":
+                t["drafts_cancelled"] += 1
+            else:
+                return
+            self.typing_recent.append({"time": time.time(), "kind": "draft", "status": status,
+                                       "prompt_tokens": out.get("prompt_tokens"), "tokens": out.get("read_tokens"),
+                                       "ms": out.get("ms")})
+
+    def _note_fork(self, entry: dict, sampling) -> None:
+        """Count a finished request that was a fork (`entry`: its history entry)."""
+        if not isinstance(sampling, dict) or sampling.get(FORK_KEY) is not True:
+            return
+        cut = entry.get("finish") in ("cancel", "disconnect")   # stopped, or its client hung up
+        written = int(entry.get("output_tokens") or 0)
+        with self.typing_lock:
+            self.typing["forks"] += 1
+            self.typing["forks_cut"] += int(cut)
+            self.typing["fork_tokens"] += written
+            self.typing_recent.append({"time": time.time(), "kind": "fork", "status": "cut" if cut else "done",
+                                       "prompt_tokens": entry.get("prompt_tokens"), "tokens": written,
+                                       "ms": float(entry.get("duration_s") or 0.0) * 1000.0})
+
+    def typing_view(self) -> dict | None:
+        """/metrics' "typing": the counters, the latest drafts and forks (newest first) and the expert index's figures
+        ("index", None without one). None on a server with no index that has seen no draft and no fork."""
+        with self.typing_lock:
+            counts, recent = dict(self.typing), list(self.typing_recent)[::-1]
+        if self.index is None and not counts["drafts"] and not counts["forks"]:
+            return None
+        index = None
+        if self.index is not None:
+            status = self.index.status()
+            index = {**self.index.metrics(), "kinds_lookup": bool(status.get("kinds_lookup")),
+                     "last_placement": status.get("last_placement")}
+        return {**counts, "recent": recent, "index": index}
+
+    def _read_draft(self, prompt: PromptText, cancel, session=None) -> dict:
         """Read a draft (render_draft) into the conversation so its request reads only what changed; nothing is
         generated. One draft per session: a newer one replaces a waiting one and stops a reading one it does not
         extend; a real request stops them all, or lets the read it extends end (preempt_drafts). `cancel`: the client
@@ -2433,6 +2494,7 @@ class Service:
                                 "draft_len": round(dl, 2) if dl is not None else None})
                             if self.index is not None:   # the placement made since the last request, if any
                                 self.history[-1]["placement"] = self.index.take_last()
+                            self._note_fork(self.history[-1], sampling)
                             self._note_best(self.history[-1])
                             fresh = getattr(self.engine, "last", None)
                             if fresh is not None and fresh is not before:      # a DONE line arrived for this request
@@ -2711,6 +2773,7 @@ class Service:
                                 "drafts_accepted": last.get("drafts_accepted"),
                                 "ttft_s": round(ttft, 2) if ttft is not None else None,
                                 "draft_len": round(dl, 2) if dl is not None else None})
+                            self._note_fork(self.history[-1], sampling)
                             self._note_best(self.history[-1])
                             fresh = getattr(self.engine, "last", None)
                             if fresh is not None and fresh is not before:

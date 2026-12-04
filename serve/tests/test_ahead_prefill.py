@@ -186,6 +186,23 @@ class AheadPrefillServer(unittest.TestCase):
                                 "read_tokens": n - 1, "ms": 1.0})
         self.assertEqual(self.engine.requests, [])        # nothing was generated
 
+    def test_metrics_count_the_drafts_and_the_forks(self):
+        self.assertNotIn("typing", self.svc.metrics())   # nothing typing-time has happened, and no index runs
+        _, read = self.draft("how do I cou")
+        self.engine.read_ahead = None
+        self.draft("how do I count")                     # answered skipped: counted, not listed
+        self.post("/v1/chat/completions", {"model": "basalt", "fork": True,
+                                           "messages": [{"role": "user", "content": "how do I count"}]})
+        self.real("how do I count")                      # a request of its own is no fork
+        typing = self.svc.metrics()["typing"]
+        written = self.svc.history[0]["output_tokens"]
+        self.assertEqual({k: v for k, v in typing.items() if k not in ("recent", "index")},
+                         {"drafts": 2, "drafts_read": 1, "drafts_cancelled": 0, "draft_tokens": read["read_tokens"],
+                          "draft_ms": read["ms"], "forks": 1, "forks_cut": 0, "fork_tokens": written})
+        self.assertIsNone(typing["index"])
+        self.assertEqual([(r["kind"], r["status"], r["tokens"]) for r in typing["recent"]],
+                         [("fork", "done", written), ("draft", "done", read["read_tokens"])])
+
     def test_images_and_bad_bodies_are_a_400(self):
         img = [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
         status, body = self.post("/v1/ahead/prefill", {"model": "basalt", "messages": [{"role": "user", "content": img}]})

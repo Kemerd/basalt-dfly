@@ -100,7 +100,7 @@ header. The top of the page always shows:
 - With no model loaded, a slow field of basalt columns on its own (8 frames a second, paused while the tab is hidden, one still
   frame under reduced motion).
 
-Under it, four tabs (keys `1` to `4`, `L` for the logs, or `#tab=req|slots|hw|logs` in the address):
+Under it, the tabs (the number keys in the order shown, `L` for the logs, or `#tab=req|slots|hw|tt|logs` in the address):
 
 - Requests: the queue, the recent requests, tokens per request, the last request, the best since the server started, the
   conversation cache (`conversation`: `parked`, `bytes`, `evictions`, `refused`, `restored`, `restored_ms`) and the totals (`totals`).
@@ -108,6 +108,10 @@ Under it, four tabs (keys `1` to `4`, `L` for the logs, or `#tab=req|slots|hw|lo
   slots, compact rows. With no model loaded the cards stay, empty.
 - Hardware: each card's load, power, temperature, VRAM and PCIe traffic, and the CPU, RAM, disk reads, experts in VRAM, driver and
   uptime.
+- Typing time, once a draft or a fork has arrived or the server runs the [expert index](configuration/expert-index.md)
+  (`typing`): the latest [drafts read ahead](configuration/ahead-prefill.md) and forks with what each read or wrote
+  and how it ended, the counts of both (`drafts`, `drafts_read`, `drafts_cancelled`, `draft_tokens`, `draft_ms`, `forks`,
+  `forks_cut`, `fork_tokens`) and the index's placements, experts moved, requests learned from, projects and files (`index`).
 - Logs: the console lines, all or warnings only. The engine's long cache lines are shown short (`cache: restored 187k tokens in
   912 ms`); the log and `/api/logs` keep the raw line. The footer always shows the newest line and the request and token totals.
 

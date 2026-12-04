@@ -278,8 +278,10 @@ function drawWeights(eng) {
   drawSplit(tiers, `Each cell is 1/${SPLIT_CELLS} of the weights' bytes, coloured by where they sit.`);
 }
 
-/* ---- tabs: Requests | Slots | Hardware | Logs (keys 1-4 and L; #tab=req|slots|hw|logs opens one) ---- */
-const TABS = ["req", "slots", "hw", "logs"];
+/* ---- tabs: Requests | Slots | Hardware | Typing time | Logs (the number keys in the order shown, and L;
+   #tab=req|slots|hw|tt|logs opens one). Typing time is shown once /metrics has "typing" ---- */
+const TABS = ["req", "slots", "hw", "tt", "logs"];
+const shownTabs = () => TABS.filter(t => t !== "tt" || tab === "tt" || (M && M.typing));
 const fromHash = (/tab=(\w+)/.exec(location.hash) || [])[1];
 let tab = (t => TABS.includes(t) ? t : "req")(fromHash || storeGet("basalt.tab3"));
 function setTab(t) {
@@ -291,7 +293,7 @@ $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[d
 document.addEventListener("keydown", e => {
   if (e.target.closest("input, textarea, .ms") || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
-  if (k >= "1" && k <= "4") setTab(TABS[+k - 1]);
+  if (k >= "1" && k <= "5") setTab(shownTabs()[+k - 1]);
   else if (k === "l") setTab("logs");
 });
 $("#ticker").addEventListener("click", () => setTab("logs"));
@@ -301,8 +303,10 @@ function drawTabs(live, reqs, slots, total, G) {
   const T = [["req", "Requests", n ? `${n} queued` : reqs.length ? String(reqs.length) : "", n ? "hot" : ""],
     ["slots", "Slots", active ? `${active}/${total}` : `${total} slot${total === 1 ? "" : "s"}`, active ? "hot" : ""],
     ["hw", "Hardware", G.length ? `${G.length} GPU${G.length === 1 ? "" : "s"}` : "", ""],
+    ["tt", "Typing time", M.typing && M.typing.drafts_read ? `${fmt(M.typing.drafts_read)} read` : "", ""],
     ["logs", "Logs", warnCount ? `${warnCount} warn` : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""]];
-  html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
+  const shown = shownTabs();
+  html($("#tabs"), T.filter(t => shown.includes(t[0])).map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
     + `<span>${t[1]}</span>${t[2] ? `<em class="${t[3]}">${t[2]}</em>` : ""}</button>`).join(""));
   $("#tabs").lastElementChild.title = `${fmt(logCount)} lines${warnCount ? `, ${warnCount} warning${warnCount === 1 ? "" : "s"}` : ""}`;
 }
@@ -533,6 +537,34 @@ function sessionList(t) {
       + kv("Average decode", n.decode_ms > 0 ? `${(n.written / (n.decode_ms / 1000)).toFixed(1)} <span class="u">tok/s</span>` : "-")
       + kv("Average read", n.prompt_ms > 0 ? `${fmt((n.prompt - n.reused) / (n.prompt_ms / 1000))} <span class="u">tok/s</span>` : "-")
       + kv("Uptime", uptime()) : kv("Requests served", "-")) + `</dl>`;
+}
+/* ---- Typing time: the latest drafts and forks | read-ahead | forks | the expert index ---- */
+const TT_KIND = { draft: "Draft read", fork: "Fork" };
+const TT_STATUS = { done: "", cancelled: "stopped", cut: "cut by its request" };
+const secs = ms => num(ms) && ms > 0 ? `${(ms / 1000).toFixed(1)} s` : "-";
+function typingRows(rows) {
+  if (!rows.length) return `<div class="qnone">No draft or fork yet</div>`;
+  // a draft's tokens are the ones it read, a fork's the ones it wrote
+  return `<table><thead><tr><th>Time</th><th>Work</th><th>Ended</th><th class="r">Prompt</th><th class="r">Tokens</th><th class="r">Took</th></tr></thead><tbody>`
+    + rows.map(r => `<tr><td>${clock(r.time * 1000)}</td><td>${esc(TT_KIND[r.kind] || r.kind)}</td>`
+      + `<td class="${r.status === "done" ? "dim" : "warn"}">${esc(TT_STATUS[r.status] ?? r.status) || "-"}</td>`
+      + `<td class="r">${num(r.prompt_tokens) ? fmt(r.prompt_tokens) : "-"}</td><td class="r">${num(r.tokens) ? `${fmt(r.tokens)} ${r.kind === "fork" ? "written" : "read"}` : "-"}</td>`
+      + `<td class="r">${num(r.ms) ? `${fmt(r.ms)} ms` : "-"}</td></tr>`).join("") + `</tbody></table>`;
+}
+function drawType(ty) {
+  if (!ty) return html($("#p-tt"), `<div class="qnone">No typing-time work on this server yet · a client sends drafts to /v1/ahead/prefill</div>`);
+  const ix = ty.index, lp = ix && ix.last_placement, idle = ty.drafts - ty.drafts_read - ty.drafts_cancelled;
+  html($("#p-tt"), `<div class="rq"><div class="rq-main"><h3>Latest<span>Drafts read ahead and forks</span></h3>${typingRows(ty.recent || [])}</div>`
+    + `<div class="rq-side fixed"><h3>Read-ahead</h3><dl class="kv">`
+    + kv("Drafts", fmt(ty.drafts)) + kv("Read", fmt(ty.drafts_read)) + kv("Stopped", fmt(ty.drafts_cancelled)) + kv("Nothing to read", fmt(Math.max(0, idle)))
+    + kv("Tokens read", fmt(ty.draft_tokens)) + kv("Time reading", secs(ty.draft_ms)) + `</dl></div>`
+    + `<div class="rq-side fixed"><h3>Forks</h3><dl class="kv">`
+    + kv("Run", fmt(ty.forks)) + kv("Cut by a request", fmt(ty.forks_cut)) + kv("Tokens written", fmt(ty.fork_tokens)) + `</dl></div>`
+    + `<div class="rq-side fixed"><h3>Expert index${ix && ix.kinds_lookup ? "<span>By kind of work</span>" : ""}</h3>`
+    + (ix ? `<dl class="kv">` + kv("Placements", fmt(ix.placements)) + kv("Experts moved", fmt(ix.moved)) + kv("Time placing", secs(ix.place_s * 1000))
+      + kv("Stopped", fmt(ix.stopped)) + kv("Requests learned", fmt(ix.learned)) + kv("Projects", fmt(ix.projects)) + kv("Files", fmt(ix.files))
+      + (lp ? `<div title="${esc(lp.root || "")}"><dt>Last placement</dt><dd>${fmt(lp.moved)} in ${fmt(lp.ms)} ms</dd></div>` : kv("Last placement", "-")) + `</dl>`
+      : `<div class="qnone">Off</div>`) + `</div></div>`);
 }
 function drawReq(live, reqs, total) {
   html($("#p-req"), `<div class="rq"><div class="rq-main"><h3>Queue</h3>${queuePane(live)}<h3>Recent requests</h3>${requestsPane(live, reqs, total > 1)}</div>`
@@ -841,6 +873,7 @@ function draw() {
   if (tab === "req") drawReq(live, reqs, total);
   else if (tab === "slots") drawSlots(slots, slots.map((_, k) => tail((hist.slot_tok_s || [])[k])), reqs, total);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
+  else if (tab === "tt") drawType(M.typing);
 }
 
 /* ---- logs: a level class per line, a warning count, the footer ticker, a filter ---- */
